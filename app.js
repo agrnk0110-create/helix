@@ -1,0 +1,1176 @@
+/* Awake Helix · 统一涡轮 —— 网页版
+ * 纯前端：只调用 window.ethereum 与公开 RPC，不保存任何私钥。
+ */
+(function () {
+  'use strict';
+
+  /* ------------------------------------------------------------------ */
+  /* 常量                                                               */
+  /* ------------------------------------------------------------------ */
+
+  const CHAIN_ID = 6714;
+  const CHAIN_HEX = '0x1a3a';
+  const CHAIN_NAME = 'Anubis Chain';
+  const RPC_URLS = ['https://rpc2.anubispace.org', 'https://rpc.anubispace.org'];
+  const SCAN = 'https://anubisscan.io';
+  const API = 'https://awakehelix.io/api/v1';
+  const GENESIS = 1790524800;
+
+  const ADDR = {
+    DAI: '0x83fd06F0846d9D90B3016bF670Efe2E0B11cDe14',
+    VAULT: '0x3DEea5f638cA0dFb03A0873CF4c0b90BA50E1aA2',
+    TURBINE: '0xE884A336550a4482Ca6A17A3F93aa30Ed4eD9BaD',
+    LP: '0xf0e9eC153F68bfa2Fc8C76165db2b80579DCB217',
+  };
+
+  const ABI = {
+    vault: [
+      'function pendingOf(address) view returns (uint256)',
+      'function usableCreditsOf(address) view returns (uint256)',
+      'function creditedCumulative(address) view returns (uint256)',
+      'function currentRoot() view returns (uint256 day, bytes32 root)',
+      'function claimStatic(uint256 amount) returns (uint256 claimed)',
+      'function claimDynamic(uint256 amount) returns (uint256 claimed)',
+      'function claimDynamicWithRoot(uint256 cumulativeAmount, bytes32[] proof, uint256 amount) returns (uint256 claimed)',
+    ],
+    turbine: [
+      'function quote(uint256 amount) view returns (uint256 daiForBuy, uint256 fee, uint256 total)',
+      'function feeBps() view returns (uint256)',
+      'function lockSeconds() view returns (uint256)',
+      'function claimedBalance(address) view returns (uint256)',
+      'function claimableOf(address) view returns (uint256)',
+      'function locksOf(address) view returns (uint256[])',
+      'function lockOf(uint256) view returns (address owner, uint256 amount, uint256 unlockAt, bool claimed)',
+      'function activate(uint256 amount, uint256 maxDaiIn, uint256 deadline) returns (uint256 lockId)',
+      'function claimUnlocked(uint256[] ids)',
+    ],
+    lp: ['function pendingOf(address) view returns (uint256)', 'function claim() returns (uint256)'],
+    erc20: [
+      'function balanceOf(address) view returns (uint256)',
+      'function allowance(address,address) view returns (uint256)',
+      'function approve(address,uint256) returns (bool)',
+    ],
+  };
+
+  const DEFAULTS = { slippageBps: 100, maxActivate: '', deadlineSec: 300, autoAt: '00:10', auto: false };
+  const KEY_CFG = 'helix.web.cfg';
+  const KEY_RUN = 'helix.web.lastRun';
+
+  /* ------------------------------------------------------------------ */
+  /* 工具                                                               */
+  /* ------------------------------------------------------------------ */
+
+  const $ = (s) => document.querySelector(s);
+  const eth = () => window.ethereum;
+
+  const short = (a) => (a ? a.slice(0, 6) + '…' + a.slice(-4) : '—');
+  const fmt = (v, d = 4) => {
+    try {
+      const n = Number(ethers.formatUnits(v, 18));
+      if (!Number.isFinite(n)) return '—';
+      return n.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+    } catch { return '—'; }
+  };
+  const fmtDay = (sec) => new Date(sec * 1000).toLocaleString('zh-CN', { hour12: false });
+
+  function shortErr(e) {
+    if (!e) return '未知错误';
+    const m = (e.shortMessage || e.reason || e.message || String(e)).toString();
+    if (/user rejected|User denied/i.test(m)) return '你在钱包里取消了';
+    return m.slice(0, 110);
+  }
+
+  // 本地配置可能被同源脚本/旧版本写坏：读入时按上限夹紧，避免滑点被放大成超大授权
+  function loadCfg() {
+    const c = { ...DEFAULTS };
+    try {
+      const raw = JSON.parse(localStorage.getItem(KEY_CFG) || '{}') || {};
+      const slip = Number(raw.slippageBps);
+      if (Number.isFinite(slip)) c.slippageBps = Math.min(300, Math.max(0, Math.round(slip)));
+      const dl = Number(raw.deadlineSec);
+      if (Number.isFinite(dl)) c.deadlineSec = Math.min(1800, Math.max(60, Math.round(dl)));
+      if (typeof raw.maxActivate === 'string' && /^\d{0,18}(\.\d{1,18})?$/.test(raw.maxActivate.trim())) c.maxActivate = raw.maxActivate.trim();
+      if (typeof raw.autoAt === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(raw.autoAt)) c.autoAt = raw.autoAt;
+      c.auto = raw.auto === true;
+    } catch (_) {}
+    return c;
+  }
+  const cfg = loadCfg();
+  function saveCfg() { try { localStorage.setItem(KEY_CFG, JSON.stringify(cfg)); } catch {} }
+
+  const VERSION = '0.6.1';
+
+  const S = {
+    account: null, pre: null, busy: false, progress: null,
+    lastRun: (() => { try { return JSON.parse(localStorage.getItem(KEY_RUN) || 'null'); } catch { return null; } })(),
+    attempt: null, dayCache: { day: null, at: 0 },
+    proofCache: null, inflight: null, fetching: false, lockCheckAt: 0, claimRows: null,
+  };
+
+  /* ------------------------------------------------------------------ */
+  /* Provider                                                          */
+  /* ------------------------------------------------------------------ */
+
+  let walletProvider = null;
+  let rpcProvider = null;
+
+  function getWalletProvider() {
+    if (!eth()) throw new Error('未检测到浏览器钱包（请安装 MetaMask / OKX 等）');
+    if (!walletProvider) walletProvider = new ethers.BrowserProvider(eth());
+    return walletProvider;
+  }
+  function warmupRpc() {
+    // 预热公共 RPC 连接（TLS/连接池），失败无所谓
+    try { getRpcProvider().getBlockNumber().catch(() => {}); } catch (_) {}
+  }
+  function getRpcProvider() {
+    if (!rpcProvider) {
+      rpcProvider = new ethers.FallbackProvider(
+        RPC_URLS.map((url, i) => ({
+          provider: new ethers.JsonRpcProvider(url, CHAIN_ID, { staticNetwork: true, batchMaxCount: 20 }),
+          priority: i + 1,
+          stallTimeout: 1500,
+        })),
+        CHAIN_ID,
+        { quorum: 1 }
+      );
+    }
+    return rpcProvider;
+  }
+  // 钱包在正确链上时优先走钱包（不受公共 RPC 限流影响），否则走 RPC
+  async function withRead(fn, preferWallet) {
+    const p1 = preferWallet && eth() ? getWalletProvider() : null;
+    if (p1) {
+      try { return await fn(p1); } catch (_) { /* 落到公共 RPC */ }
+    }
+    return await fn(getRpcProvider());
+  }
+  function contracts(prov) {
+    return {
+      vault: new ethers.Contract(ADDR.VAULT, ABI.vault, prov),
+      turbine: new ethers.Contract(ADDR.TURBINE, ABI.turbine, prov),
+      lp: new ethers.Contract(ADDR.LP, ABI.lp, prov),
+      dai: new ethers.Contract(ADDR.DAI, ABI.erc20, prov),
+    };
+  }
+  async function getSigner() {
+    return getWalletProvider().getSigner(S.account);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 链操作                                                             */
+  /* ------------------------------------------------------------------ */
+
+  async function ensureChain() {
+    const e = eth();
+    if (!e) throw new Error('未检测到浏览器钱包');
+    const cur = await e.request({ method: 'eth_chainId' });
+    if (parseInt(cur, 16) === CHAIN_ID) return;
+    try {
+      await e.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: CHAIN_HEX }] });
+    } catch (err) {
+      const code = (err && err.code) || 0;
+      if (code === 4902 || code === -32603) {
+        await e.request({
+          method: 'wallet_addEthereumChain',
+          params: [{
+            chainId: CHAIN_HEX,
+            chainName: CHAIN_NAME,
+            nativeCurrency: { name: 'DAI', symbol: 'DAI', decimals: 18 },
+            rpcUrls: RPC_URLS,
+            blockExplorerUrls: [SCAN],
+          }],
+        });
+      } else {
+        throw new Error('请把钱包切到 Anubis Chain（chainId 6714）');
+      }
+    }
+  }
+
+  async function connect() {
+    const e = eth();
+    if (!e) throw new Error('未检测到浏览器钱包');
+    // 静默优先：已授权过的站点直接拿到账户，不弹窗；没授权才请求授权
+    let accounts = [];
+    try { accounts = await e.request({ method: 'eth_accounts' }); } catch (_) {}
+    if (!accounts || !accounts.length) {
+      accounts = await e.request({ method: 'eth_requestAccounts' });
+    }
+    if (!accounts || !accounts.length) throw new Error('钱包未授权：点右上角「连接钱包」');
+    await ensureChain();
+    return accounts[0];
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* API                                                                */
+  /* ------------------------------------------------------------------ */
+
+  async function fetchJson(url, timeoutMs = 3000) {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    try {
+      const r = await fetch(url, { headers: { accept: 'application/json' }, signal: ctrl ? ctrl.signal : undefined });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.json();
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  const dayFallback = () => Math.floor(Date.now() / 1000 / 86400) - Math.floor(GENESIS / 86400);
+  async function fetchDay() {
+    try {
+      const j = await fetchJson(`${API}/emission`, 800);
+      if (j && j.clock && Number.isFinite(j.clock.currentDay)) return j.clock.currentDay;
+    } catch (_) {}
+    return dayFallback();
+  }
+  // 打开页面就先拉一次（与钱包授权并行），省掉预检里的等待
+  function prefetchDay() {
+    if (S.dayCache.day !== null) return;
+    fetchDay().then((d) => { S.dayCache = { day: d, at: Date.now() }; }).catch(() => {});
+  }
+  async function fetchDayCached() {
+    if (S.dayCache.day !== null && Date.now() - S.dayCache.at < 10 * 60_000) return S.dayCache.day;
+    const d = await fetchDay();
+    S.dayCache = { day: d, at: Date.now() };
+    return d;
+  }
+
+  async function fetchProof(account) {
+    const cached = S.proofCache;
+    if (cached && cached.account === account && Date.now() - cached.at < 60_000) return cached.value;
+    let value = null;
+    for (let i = 0; i < 2; i++) {
+      try {
+        const j = await fetchJson(`${API}/emission/${account}/proof`, 2000);
+        if (j && Array.isArray(j.proof) && j.proof.length && j.proof.length <= 64 && j.root && j.cumulativeRaw != null) {
+          const hex = (x) => { const v = String(x); return v.startsWith('0x') ? v : '0x' + v; };
+          value = { day: Number(j.day), root: hex(j.root), cumulative: BigInt(j.cumulativeRaw), proof: j.proof.map(hex) };
+        }
+        break;
+      } catch (_) { /* 该接口偶尔 502，重试一次 */ }
+    }
+    S.proofCache = { account, at: Date.now(), value };
+    return value;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 预检                                                               */
+  /* ------------------------------------------------------------------ */
+
+  async function preflight(account) {
+    const t0 = Date.now();
+    const out = {
+      account, day: null, chainOk: false, at: t0, ms: 0,
+      staticAmount: 0n, dynamicAmount: 0n, dynamicGross: 0n, lpAmount: 0n, total: 0n, grossTotal: 0n,
+      proof: null, useRoot: false,
+      daiBal: 0n, allowance: 0n,
+      quote: { buy: 0n, fee: 0n, total: 0n }, quoteBase: 0n, quoteIsEstimate: false,
+      h: 0n, feeBps: 0n, lockSeconds: 0n, unlockIds: [], unlockable: 0n, notes: [],
+      locks: [], lockCount: 0, lockedCount: 0, lockedAmount: 0n, nextUnlock: 0,
+    };
+
+    // 钱包是否在正确链上（本地调用，几十毫秒），决定优先走钱包还是公共 RPC
+    try {
+      if (eth()) out.chainOk = parseInt(await eth().request({ method: 'eth_chainId' }), 16) === CHAIN_ID;
+    } catch (_) { out.chainOk = false; }
+
+    await withRead(async (prov) => {
+      const { vault, turbine, lp, dai } = contracts(prov);
+      const rd = (label, p, fb) => Promise.resolve(p).catch((e) => { out.notes.push(`${label}读取失败：${shortErr(e)}`); return fb; });
+
+      // proof 单独起跑，不阻塞主流程（该接口实测可到 5s）
+      const proofP = fetchProof(account).catch(() => null);
+
+      // 第一轮：11 个链上读取全部并发（原来是 12 次串行往返）
+      const [day, pending, usable, lpAmt, h, daiBal, allowance, feeBps, lockSeconds, rootInfo, credited, claimable, lockIdsRaw] = await Promise.all([
+        fetchDayCached(),
+        rd('个人排放', vault.pendingOf(account), 0n),
+        rd('排放额度', vault.usableCreditsOf(account), 0n),
+        rd('LP 空投', lp.pendingOf(account), 0n),
+        rd('Turbine', turbine.claimedBalance(account), 0n),
+        rd('DAI 余额', dai.balanceOf(account), 0n),
+        rd('DAI 授权', dai.allowance(account, ADDR.TURBINE), 0n),
+        rd('手续费', turbine.feeBps(), 0n),
+        rd('锁定期', turbine.lockSeconds(), 0n),
+        rd('排放根', vault.currentRoot(), null),
+        rd('累计排放', vault.creditedCumulative(account), 0n),
+        rd('可解锁', turbine.claimableOf(account), 0n),
+        rd('锁仓', turbine.locksOf(account), []),
+      ]);
+
+      Object.assign(out, { day, h, daiBal, allowance, feeBps, lockSeconds, lpAmount: lpAmt, unlockable: claimable });
+
+      // 第二轮：依赖第一轮结果的模拟/报价，同样并发
+      const jobs = [];
+      const guess = pending > usable ? pending - usable : 0n;
+      if (guess > 0n) {
+        jobs.push((async () => {
+          try { out.staticAmount = await vault.claimStatic.staticCall(guess, { from: account }); }
+          catch (e) { out.staticAmount = guess; out.notes.push(`个人排放模拟失败：${shortErr(e)}，按链上差额显示`); }
+        })());
+      }
+      jobs.push((async () => {
+        out.dynamicGross = usable;
+        // 最多等 2.5s 的 proof；到点没回来就走普通 claimDynamic
+        const proof = await Promise.race([
+          proofP,
+          new Promise((r) => setTimeout(() => r(null), 2500)),
+        ]);
+        const onchainRoot = rootInfo ? String(rootInfo[1]) : '';
+        const rootDelta = proof && onchainRoot && proof.root.toLowerCase() === onchainRoot.toLowerCase() && proof.cumulative > credited
+          ? proof.cumulative - credited : 0n;
+        if (rootDelta > 0n) {
+          // 与站点一致：有未入账的根增量时，显示并领取 rootClaimable（已被 NFT 额度截断）
+          const MAX = (1n << 256n) - 1n;
+          try {
+            const got = await vault.claimDynamicWithRoot.staticCall(proof.cumulative, proof.proof, MAX, { from: account });
+            out.dynamicAmount = got;
+            out.dynamicGross = got;
+            out.proof = proof;
+            out.useRoot = true;
+          } catch (e) { out.notes.push(`带 proof 领取模拟失败：${shortErr(e)}，改走普通领取`); }
+        }
+        if (out.dynamicAmount === 0n && usable > 0n) {
+          // 与站点一致：没有根增量时显示可领原值，领取时再按 NFT 额度截断
+          try { out.dynamicAmount = await vault.claimDynamic.staticCall(usable, { from: account }); }
+          catch (e) { out.notes.push(`动态排放模拟失败：${shortErr(e)}`); }
+        }
+        if (out.dynamicGross > 0n && out.dynamicAmount === 0n) {
+          out.notes.push('动态排放额度已满：本次搬不动，额度留在金库等 NFT 额度释放');
+        }
+      })());
+      if (h > 0n) {
+        jobs.push((async () => {
+          try {
+            const q = await turbine.quote(h);
+            out.quote = { buy: q[0], fee: q[1], total: q[2] };
+            out.quoteBase = h;
+            out.quoteIsEstimate = false;
+          } catch (e) { out.notes.push(`报价失败：${shortErr(e)}`); }
+        })());
+      }
+      const lockIds = Array.isArray(lockIdsRaw) ? lockIdsRaw : [];
+      out.lockCount = lockIds.length;
+      if (lockIds.length) {
+        jobs.push((async () => {
+          try {
+            const recent = lockIds.slice(-10);
+            const now = Math.floor(Date.now() / 1000);
+            const lks = await Promise.all(recent.map((id) => turbine.lockOf(id).catch(() => null)));
+            recent.forEach((id, i) => {
+              const lk = lks[i];
+              if (!lk) return;
+              const amount = BigInt(lk[1]);
+              const unlockAt = Number(lk[2]);
+              const claimed = !!lk[3];
+              out.locks.push({ id, amount, unlockAt, claimed });
+              if (claimed) return;
+              if (unlockAt <= now) out.unlockIds.push(id);
+              else {
+                out.lockedAmount += amount;
+                out.lockedCount += 1;
+                if (!out.nextUnlock || unlockAt < out.nextUnlock) out.nextUnlock = unlockAt;
+              }
+            });
+          } catch (_) {}
+        })());
+      }
+      await Promise.all(jobs);
+
+      out.total = out.staticAmount + out.dynamicAmount + out.lpAmount;
+      out.grossTotal = out.staticAmount + out.dynamicGross + out.lpAmount;
+
+      // 第三轮（仅首次激活）：还没有待激活余额时，按“领取后总量”估算报价
+      if (out.h === 0n && out.total > 0n) {
+        try {
+          const q = await turbine.quote(out.total);
+          out.quote = { buy: q[0], fee: q[1], total: q[2] };
+          out.quoteBase = out.total;
+          out.quoteIsEstimate = true;
+        } catch (e) { out.notes.push(`报价失败：${shortErr(e)}`); }
+      }
+    }, out.chainOk);
+
+    out.ms = Date.now() - t0;
+    return out;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 动作                                                               */
+  /* ------------------------------------------------------------------ */
+
+  function busy(on, progress) {
+    S.busy = on;
+    S.progress = progress || null;
+    render();
+  }
+
+  async function runClaims() {
+    if (S.busy) return;
+    busy(true);
+    try {
+      const account = await connect();
+      S.account = account.toLowerCase();
+      paintWallet();
+      log(`开始预检 ${short(account)}`);
+      const pre = await preflight(account);
+      S.pre = pre;
+      render();
+
+      const steps = [];
+      if (pre.staticAmount > 0n) steps.push({ name: '个人排放', amount: pre.staticAmount, call: (c) => c.vault.claimStatic(pre.staticAmount) });
+      if (pre.dynamicAmount > 0n) {
+        steps.push({
+          name: '社区动态排放',
+          amount: pre.dynamicAmount,
+          call: (c) => pre.useRoot
+            ? c.vault.claimDynamicWithRoot(pre.proof.cumulative, pre.proof.proof, pre.dynamicAmount)
+            : c.vault.claimDynamic(pre.dynamicAmount),
+        });
+      }
+      if (pre.lpAmount > 0n) steps.push({ name: 'LP 空投', amount: pre.lpAmount, call: (c) => c.lp.claim() });
+      if (pre.unlockable > 0n) steps.push({ name: '解锁锁仓', amount: pre.unlockable, kind: 'unlock' });
+
+      if (!steps.length) {
+        log('今日三笔均为 0，也没有到期的锁仓', 'warn');
+        toast('今日无可领取');
+        return;
+      }
+
+      const claimSteps = steps.filter((x) => x.kind !== 'unlock');
+      log(`共 ${steps.length} 项待领取，排放合计 ${fmt(pre.total, 6)} AiLGNS`);
+      const signer = await getSigner();
+      const C = contracts(signer);
+      let failed = null;
+      let fails = 0;
+      const rows = steps.map((s) => ({ name: s.name, amount: s.amount, status: 'wait' }));
+      S.claimRows = rows;
+
+      for (let i = 0; i < steps.length; i++) {
+        const s = steps[i];
+        busy(true, { i: i + 1, n: steps.length });
+        log(`${i + 1}/${steps.length} 领取 ${s.name} ${fmt(s.amount, 6)} …`);
+        try {
+          if (s.kind === 'unlock') {
+            const r = await claimUnlockedAll(C, account);
+            if (!r.count) { rows[i].status = 'skip'; log('解锁：链上已无可领（可能刚被领过）', 'warn'); }
+            else { rows[i].status = 'ok'; rows[i].amount = r.amount; log(`${s.name} ✓ ${fmt(r.amount, 6)} AiLGNS`, 'ok'); }
+          } else {
+            const tx = await s.call(C);
+            log(`已发送 ${tx.hash.slice(0, 12)}… 等待确认`);
+            await tx.wait();
+            rows[i].status = 'ok';
+            log(`${s.name} ✓`, 'ok');
+          }
+        } catch (e) {
+          rows[i].status = 'err';
+          rows[i].error = shortErr(e);
+          log(`${s.name} ✗ ${shortErr(e)}`, 'err');
+          failed = failed || e;
+          fails += 1;
+        }
+      }
+
+      const okCount = rows.filter((r) => r.status === 'ok').length;
+      try { S.pre = await preflight(account); } catch (_) {}
+      render();
+
+      if (fails) {
+        toast(`${okCount} 笔成功，${fails} 笔失败`, true);
+        log(`领取结束：${okCount} 成 ${fails} 败，可再点一次补领失败的`, 'warn');
+        return;
+      }
+
+      if (claimSteps.length) S.lastRun = { day: S.pre.day, at: Date.now() };
+      try { localStorage.setItem(KEY_RUN, JSON.stringify(S.lastRun)); } catch {}
+      log('领取完成，已进入 Turbine 待激活余额', 'ok');
+      toast(`领取完成 ${fmt(S.pre.h, 6)} AiLGNS 待激活`);
+      if (S.pre.notes.length) log(S.pre.notes.join('；'), 'warn');
+    } catch (e) {
+      log(`执行失败：${shortErr(e)}`, 'err');
+      toast(`失败：${shortErr(e)}`, true);
+    } finally {
+      busy(false);
+    }
+  }
+
+  async function prepareActivate(account) {
+    await ensureChain();
+    const prov = getWalletProvider();
+    // 防御：确认 Turbine 地址在当前链上真的有合约（防切错链后把 approve 发到同名地址）
+    let code = null;
+    try { code = await prov.getCode(ADDR.TURBINE); } catch (_) { /* 个别 RPC 不支持，跳过该检查 */ }
+    if (code === '0x') throw new Error('当前网络找不到 Turbine 合约（请检查钱包网络）');
+    const C0 = contracts(prov);
+    const h = await C0.turbine.claimedBalance(account);
+    if (h === 0n) { toast('Turbine 待激活余额为 0'); return null; }
+
+    let amount = h;
+    const capCfg = Number(cfg.maxActivate) || 0;
+    if (capCfg > 0) {
+      const cap = ethers.parseUnits(String(cfg.maxActivate), 18);
+      if (cap > 0n && cap < amount) amount = cap;
+    }
+
+    const q = await C0.turbine.quote(amount);
+    const total = q[2];
+    const fee = q[1];
+    const slipBps = Math.min(300, Math.max(0, Number(cfg.slippageBps) || 0));
+    const slip = BigInt(Math.round(slipBps));
+    const maxDaiIn = (total * (10000n + slip)) / 10000n;
+
+    const dai = new ethers.Contract(ADDR.DAI, ABI.erc20, prov);
+    const [bal, allow] = await Promise.all([
+      dai.balanceOf(account),
+      dai.allowance(account, ADDR.TURBINE),
+    ]);
+    if (bal < maxDaiIn) {
+      throw new Error(`DAI 不足：需要 ${fmt(maxDaiIn, 2)}，余额 ${fmt(bal, 2)}`);
+    }
+    return { h, amount, total, fee, maxDaiIn, needApprove: allow < maxDaiIn, bal };
+  }
+
+  async function executeActivate(account, plan) {
+    await ensureChain();
+    const signer = await getSigner();
+
+    if (plan.needApprove) {
+      log(`授权 DAI ${fmt(plan.maxDaiIn, 4)} 给 Turbine（含滑点上限）…`);
+      const txa = await new ethers.Contract(ADDR.DAI, ABI.erc20, signer).approve(ADDR.TURBINE, plan.maxDaiIn);
+      await txa.wait();
+      log('授权 ✓', 'ok');
+    }
+
+    const turbine = new ethers.Contract(ADDR.TURBINE, ABI.turbine, signer);
+    log(`激活 ${fmt(plan.amount, 6)} AiLGNS，最多付 ${fmt(plan.maxDaiIn, 4)} DAI …`);
+    const deadline = Math.floor(Date.now() / 1000) + Number(cfg.deadlineSec || 300);
+    const tx = await turbine.activate(plan.amount, plan.maxDaiIn, deadline);
+    const rc = await tx.wait();
+    log('激活 ✓', 'ok');
+
+    try {
+      for (const l of rc.logs) {
+        try {
+          const p = turbine.interface.parseLog(l);
+          if (p && p.name === 'TurbineActivated') log(`lockId = ${p.args.lockId}`, 'ok');
+        } catch (_) {}
+      }
+    } catch (_) {}
+
+    S.pre = await preflight(account);
+    render();
+    const left = S.pre.h;
+    const lockH = Math.round(Number(S.pre.lockSeconds || 86400) / 3600);
+    if (left > 0n) {
+      toast(`已激活，剩余 ${fmt(left, 6)} AiLGNS 可再激活一次`);
+    } else {
+      toast(`激活成功，${lockH} 小时后可解锁`);
+    }
+  }
+
+  async function runActivate() {
+    if (S.busy) return;
+    const account = S.pre && S.pre.account;
+    if (!account) { toast('请先连接钱包并刷新'); return; }
+
+    busy(true);
+    let plan = null;
+    try {
+      plan = await prepareActivate(account);
+    } catch (e) {
+      log(`准备激活失败：${shortErr(e)}`, 'err');
+      toast(`无法激活：${shortErr(e)}`, true);
+      return;
+    } finally {
+      busy(false);
+    }
+    if (!plan) return;
+
+    const slipPct = (Number(cfg.slippageBps) || 0) / 100;
+    const rest = plan.h - plan.amount;
+    const lockH = Math.round(Number(S.pre && S.pre.lockSeconds || 86400) / 3600);
+    const body = `
+      <div class="row"><span class="k">激活数量</span><span class="v mono">${fmt(plan.amount, 6)} AiLGNS</span></div>
+      <div class="row"><span class="k">需付 DAI</span><span class="v mono">${fmt(plan.total, 4)}</span></div>
+      <div class="row"><span class="k">其中手续费</span><span class="v mono">${fmt(plan.fee, 4)}（2.5%）</span></div>
+      <div class="row"><span class="k">授权上限</span><span class="v mono">${fmt(plan.maxDaiIn, 4)}</span></div>
+      <div class="row"><span class="k">滑点保护</span><span class="v mono">${slipPct.toFixed(2)}%</span></div>
+      <div class="row"><span class="k">锁定期</span><span class="v mono">${lockH} 小时</span></div>
+      ${rest > 0n ? `<div class="hint">激活后还剩 ${fmt(rest, 6)} AiLGNS 待激活（受单次上限限制）。</div>` : ''}
+      ${plan.needApprove ? '<div class="hint">需要先做一次 DAI 授权，钱包里会多一次确认。</div>' : '<div class="hint">DAI 授权已有，可直接激活。</div>'}
+      <div class="hint warn">确认后按链上实时价格成交，剩余 DAI 不会退回。</div>`;
+
+    const ok = await confirmSheet({
+      title: `确认激活 ${fmt(plan.amount, 6)} AiLGNS`,
+      body,
+      okText: '去钱包签名',
+      cancelText: '再想想',
+    });
+    if (!ok) { log('已取消激活'); return; }
+
+    busy(true);
+    try {
+      await executeActivate(account, plan);
+    } catch (e) {
+      log(`激活失败：${shortErr(e)}`, 'err');
+      toast(`激活失败：${shortErr(e)}`, true);
+      try { S.pre = await preflight(account); render(); } catch (_) {}
+    } finally {
+      busy(false);
+    }
+  }
+
+  // 领取所有已到期的涡轮锁定；返回 {count, amount}
+  async function claimUnlockedAll(C, account) {
+    const ids = Array.from(await C.turbine.locksOf(account)).map((x) => BigInt(x)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    if (!ids.length) return { count: 0, amount: 0n };
+    const now = Math.floor(Date.now() / 1000);
+    const lks = await Promise.all(ids.map((id) => C.turbine.lockOf(id).catch(() => null)));
+    let ready = ids.filter((id, i) => {
+      const lk = lks[i];
+      return lk && !lk[3] && Number(lk[2]) <= now;
+    });
+    if (!ready.length) return { count: 0, amount: 0n };
+
+    const amountOf = (id) => {
+      const i = ids.findIndex((x) => x === id);
+      return i >= 0 && lks[i] ? lks[i][1] : 0n;
+    };
+
+    // 先整批预演，失败再逐笔核对，避免一个 id 拖垮整笔交易
+    try {
+      await C.turbine.claimUnlocked.staticCall(ready, { from: account });
+    } catch (e) {
+      log(`解锁预演失败：${shortErr(e)}，改为逐笔核对`, 'err');
+      const ok = [];
+      for (const id of ready) {
+        try { await C.turbine.claimUnlocked.staticCall([id], { from: account }); ok.push(id); }
+        catch (err) { log(`lock #${id} 不可领：${shortErr(err)}`, 'err'); }
+      }
+      ready = ok;
+    }
+    if (!ready.length) return { count: 0, amount: 0n };
+
+    const BATCH = 30;
+    let sent = 0;
+    let amount = 0n;
+    for (let i = 0; i < ready.length; i += BATCH) {
+      const chunk = ready.slice(i, i + BATCH);
+      const tx = await C.turbine.claimUnlocked(chunk);
+      log(`解锁已发送 ${String(tx.hash).slice(0, 12)}…`);
+      await tx.wait();
+      sent += chunk.length;
+      for (const id of chunk) amount += amountOf(id);
+      log(`解锁 ${chunk.length} 笔 ✓`, 'ok');
+    }
+    return { count: sent, amount };
+  }
+
+  async function revoke() {
+    if (S.busy) return;
+    busy(true);
+    try {
+      const account = S.account || (await connect());
+      if (!S.account) S.account = account.toLowerCase();
+      await ensureChain();
+      const signer = await getSigner();
+      const tx = await new ethers.Contract(ADDR.DAI, ABI.erc20, signer).approve(ADDR.TURBINE, 0n);
+      await tx.wait();
+      log('已撤销 DAI → Turbine 授权', 'ok');
+      S.pre = await preflight(S.account);
+      render();
+    } catch (e) {
+      log(`撤销失败：${shortErr(e)}`, 'err');
+    } finally {
+      busy(false);
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 定时（页面开着才跑）                                                */
+  /* ------------------------------------------------------------------ */
+
+  function nowHm() {
+    const d = new Date();
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  }
+
+  async function tickAuto() {
+    if (!cfg.auto || S.busy || !eth()) return;
+    if (nowHm() < (cfg.autoAt || '00:10')) return;
+    const day = await fetchDayCached();
+    if (S.lastRun && Number(S.lastRun.day) >= day) return;
+    if (S.attempt && S.attempt.day === day && Date.now() - S.attempt.ts < 15 * 60_000) return;
+    S.attempt = { day, ts: Date.now() };
+    if (!S.account) {
+      try {
+        const accts = await eth().request({ method: 'eth_accounts' });
+        if (!accts || !accts.length) return;
+        S.account = accts[0].toLowerCase();
+      } catch (_) { return; }
+    }
+    log(`自动领取触发（${cfg.autoAt}，Day ${day}）`, 'ok');
+    runClaims();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* UI                                                                 */
+  /* ------------------------------------------------------------------ */
+
+  const logs = [];
+  function log(msg, kind) {
+    logs.push({ t: new Date().toLocaleTimeString('zh-CN', { hour12: false }), msg, kind: kind || 'info' });
+    if (logs.length > 80) logs.shift();
+    renderLog();
+  }
+  function renderLog() {
+    const box = el('log');
+    if (!box) return;
+    box.innerHTML = logs.map((l) => `<div class="${l.kind}" title="${esc(l.msg)}">[${l.t}] ${esc(l.msg)}</div>`).join('');
+    box.scrollTop = box.scrollHeight;
+    el('logCount').textContent = String(logs.length);
+  }
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  let toastTimer = null;
+  function toast(msg, isErr) {
+    const t = el('toast');
+    t.textContent = msg;
+    t.className = 'toast on' + (isErr ? ' err' : '');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { t.className = 'toast'; }, 4200);
+  }
+
+  const el = (id) => document.getElementById(id);
+  function setHtml(id, html) { const n = el(id); if (n) n.innerHTML = html; }
+
+  // 钱包按钮只用 textContent 写入账户，避免把钱包返回的字符串当 HTML
+  function paintWallet() {
+    const b = el('btnConnect');
+    if (!b) return;
+    if (typeof document.createElement !== 'function') {
+      b.innerHTML = `<span class="wdot"></span>${esc(short(S.account))}`;
+      return;
+    }
+    b.textContent = '';
+    const dot = document.createElement('span');
+    dot.className = 'wdot';
+    b.appendChild(dot);
+    b.appendChild(document.createTextNode(short(S.account)));
+  }
+
+  function renderStatus() {
+    const p = S.pre;
+    try { document.body.setAttribute('aria-busy', S.fetching ? 'true' : 'false'); } catch (_) {}
+    const connected = !!S.account;
+    const chainOk = p ? p.chainOk : null;
+    setHtml('status', `
+      <span><span class="dot ${connected ? (chainOk === null ? '' : chainOk ? 'on' : 'off') : ''}"></span>${connected ? '已连接' : '未连接钱包'}</span>
+      <span>Day ${p && p.day ? p.day : '—'}</span>
+      <span>Anubis ${chainOk === null ? '—' : chainOk ? '6714 ✓' : '非 6714'}</span>
+      ${p && p.ms !== undefined ? `<span class="dim">读取 ${Math.max(1, p.ms)}ms</span>` : (S.fetching ? '<span class="dim">读取中…</span>' : '')}
+      ${S.lastRun && p && S.lastRun.day === p.day ? '<span class="chip ok">今日已领取</span>' : ''}
+    `);
+  }
+
+  function kpi(k, v, unit, sub, cls) {
+    return `<div><span>${k}</span><b>${v}${unit ? `<em>${unit}</em>` : ''}</b>${sub ? `<i class="${cls || ''}">${sub}</i>` : ''}</div>`;
+  }
+  function kpiSkeleton(k) {
+    return `<div><span>${k}</span><b class="sk sk-lg" style="width:58%;margin:6px 0 7px"></b><i class="sk" style="width:40%"></i></div>`;
+  }
+  function claimRow(name, desc, amount) {
+    const zero = amount === undefined || amount === 0n;
+    return `<div class="it${zero ? ' zero' : ''}">
+      <div class="n">${name}<small>${desc}</small></div>
+      <div class="a">${zero ? '—' : fmt(amount, 6)}<small>${zero ? '暂无' : 'AiLGNS'}</small></div>
+    </div>`;
+  }
+
+  function renderBody() {
+    const p = S.pre;
+    if (!p) {
+      setHtml('flow', '');
+      setHtml('kpis', S.fetching ? `
+        ${kpiSkeleton('待领取')}${kpiSkeleton('涡轮待激活')}${kpiSkeleton('需付')}${kpiSkeleton('下次解锁')}
+      ` : `
+        ${kpi('待领取', '—', '', '连接后读取')}
+        ${kpi('涡轮待激活', '—', '', '领取后汇总')}
+        ${kpi('需付', '—', '', '按实时报价')}
+        ${kpi('下次解锁', '—', '', '无锁仓')}
+      `);
+      setHtml('body', `
+        <section class="card step">
+          <div class="sh"><span class="no">01</span><div><h3>领取排放与空投</h3><p>三笔全部进 Turbine 待激活</p></div></div>
+          ${claimRow('个人排放', 'Power 累积 · 不占 NFT 额度')}
+          ${claimRow('社区动态排放', '受 Production NFT 的 DAI 额度限制')}
+          ${claimRow('LP 空投', '领取后直接进入涡轮待激活')}
+          <div class="foot"><span>本次进涡轮</span><b>—</b></div>
+        </section>
+        <section class="card step">
+          <div class="sh"><span class="no">02</span><div><h3>参与涡轮激活</h3><p>用 DAI 按实时价买入等量 AiLGNS，锁 24h</p></div></div>
+          <div class="hint">连接钱包后显示实时成本。</div>
+        </section>
+      `);
+      return;
+    }
+
+    const q = p.quote;
+    const enough = p.daiBal >= q.total;
+    const okCount = [p.staticAmount, p.dynamicAmount, p.lpAmount].filter((x) => x > 0n).length;
+    const lockHours = Math.round(Number(p.lockSeconds || 86400) / 3600);
+    const priceWei = p.h > 0n && q.total > 0n ? (q.total * 10n ** 18n) / p.h : 0n;
+    const nowS = Math.floor(Date.now() / 1000);
+    const lockTotal = Number(p.lockSeconds || 86400);
+    const lockRemain = p.nextUnlock ? Math.max(0, Number(p.nextUnlock) - nowS) : 0;
+    const lockPct = p.nextUnlock ? Math.max(3, Math.min(100, Math.round((1 - lockRemain / lockTotal) * 100))) : 0;
+
+    const kpis = `
+      ${kpi('待领取', fmt(p.grossTotal, 6), 'AiLGNS', p.unlockable > 0n ? `另 ${fmt(p.unlockable, 4)} 可解锁` : `${okCount}/3 笔有额度`)}
+      ${kpi('涡轮待激活', fmt(p.h, 6), 'AiLGNS', p.h > 0n ? '可激活' : '暂无')}
+      ${kpi(q.total > 0n ? (p.quoteIsEstimate ? '预计需付' : '需付') : '需付', q.total > 0n ? fmt(q.total, 4) : '—', q.total > 0n ? 'DAI' : '', q.total > 0n ? '含手续费' : '无需激活')}
+      ${kpi('下次解锁', p.lockedCount > 0 ? fmtCountdown(p.nextUnlock) : '—', '', p.lockedCount > 0 ? `${p.lockedCount} 笔锁仓中` : '无锁仓')}
+    `;
+
+    const step1 = `<section class="card step">
+      <div class="sh"><span class="no">01</span><div><h3>领取排放与空投</h3><p>三笔全部进 Turbine 待激活</p></div></div>
+      ${claimRow('个人排放', 'Power 累积 · 不占 NFT 额度', p.staticAmount)}
+      ${claimRow('社区动态排放', p.dynamicGross > p.dynamicAmount
+        ? `额度 · 本次可进涡轮 ${fmt(p.dynamicAmount, 6)}（NFT 额度不足）`
+        : '受 Production NFT 的 DAI 额度限制', p.dynamicGross)}
+      ${claimRow('LP 空投', '领取后直接进入涡轮待激活', p.lpAmount)}
+      <div class="foot"><span>本次进涡轮</span><b>${fmt(p.total, 6)}<em>AiLGNS</em></b></div>
+      ${p.grossTotal > p.total ? `<div class="footnote">额度合计 ${fmt(p.grossTotal, 6)}，其中 ${fmt(p.grossTotal - p.total, 6)} 受 NFT 额度限制，留在金库</div>` : ''}
+    </section>`;
+
+    const step2 = `<section class="card step">
+      <div class="sh"><span class="no">02</span><div><h3>参与涡轮激活</h3><p>按实时价用 DAI 买入等量 AiLGNS，锁定 ${lockHours}h</p></div></div>
+      <div class="stats">
+        ${kpi('单价', priceWei > 0n ? fmt(priceWei, 2) : '—', priceWei > 0n ? 'DAI' : '', priceWei > 0n ? '每 1 AiLGNS（含费）' : '')}
+        ${kpi('手续费', q.total > 0n ? fmt(q.fee, 4) : '—', q.total > 0n ? 'DAI' : '', q.total > 0n ? `费率 2.5%` : '')}
+        ${kpi('滑点上限', `${(cfg.slippageBps / 100).toFixed(2)}%`, '', '授权按上限预留')}
+        ${kpi('DAI 余额', fmt(p.daiBal, 2), 'DAI', q.total > 0n ? (enough ? '可覆盖本次' : '不足') : '', q.total > 0n ? (enough ? 'ok' : 'bad') : '')}
+      </div>
+      ${p.h > 0n && q.total > 0n && !enough ? `<div class="hint err">需要 ${fmt(q.total, 2)} DAI，余额 ${fmt(p.daiBal, 2)}：先换点 DAI，或降低单次激活上限。</div>` : ''}
+      ${p.h <= 0n ? '<div class="hint">先把领取额度领进涡轮，再回来激活。</div>' : ''}
+    </section>`;
+
+    const step3 = p.lockCount > 0 ? `<section class="card step">
+      <div class="sh"><span class="no">03</span><div><h3>涡轮锁仓</h3><p>到期后领回</p></div><span class="st">${p.lockCount} 笔</span></div>
+      <div class="rows">
+        <div class="row"><span class="k">未到期</span><span class="v mono">${fmt(p.lockedAmount, 6)} AiLGNS</span></div>
+        <div class="row"><span class="k">到期可领</span><span class="v mono">${fmt(p.unlockable, 6)} AiLGNS</span></div>
+      </div>
+      ${p.lockedCount > 0 ? `<div class="bar"><i style="width:${lockPct}%"></i></div>
+      <div class="barnote"><span>最近一笔锁仓进度 ${lockPct}%</span><span><b class="mono" id="cdown">${fmtCountdown(p.nextUnlock)}</b> 后解锁</span></div>` : ''}
+    </section>` : '';
+
+    const resultCard = (S.claimRows && S.claimRows.length) ? `<section class="card step">
+      <div class="sh"><span class="no">✓</span><div><h3>本次领取结果</h3><p>${S.claimRows.filter((r) => r.status === 'ok').length}/${S.claimRows.length} 笔成功</p></div></div>
+      <div class="rows">
+        ${S.claimRows.map((r) => `<div class="row"><span class="k">${esc(r.name)}</span><span class="v mono">${fmt(r.amount, 6)} <span class="chip ${r.status === 'ok' ? 'ok' : r.status === 'err' ? 'err' : 'warn'}">${r.status === 'ok' ? '已领' : r.status === 'err' ? '失败' : '跳过'}</span></span></div>`).join('')}
+      </div>
+    </section>` : '';
+
+    const notes = p.notes.length ? `<div class="hint warn">${p.notes.map(esc).join('<br>')}</div>` : '';
+    const cur = p.total > 0n ? 1 : p.unlockable > 0n ? 3 : p.h > 0n ? 2 : p.lockCount > 0 ? 3 : 1;
+    const stc = (i) => (i === cur ? 'cur' : '');
+    const flow = `<div class="flow">
+      <span class="fstep ${stc(1)}"><span class="fn">01</span><b>领取排放</b><small>${okCount}/3 笔可领</small></span>
+      <span class="farrow">→</span>
+      <span class="fstep ${stc(2)}"><span class="fn">02</span><b>涡轮激活</b><small>${p.h > 0n ? `${fmt(p.h, 4)} AiLGNS` : '待领取'}</small></span>
+      <span class="farrow">→</span>
+      <span class="fstep ${stc(3)}"><span class="fn">03</span><b>领取解锁</b><small>${p.unlockable > 0n ? fmt(p.unlockable, 6) : p.lockCount > 0 ? '锁仓中' : '无'}</small></span>
+    </div>`;
+    setHtml('flow', flow);
+    setHtml('kpis', kpis);
+    setHtml('body', step1 + step2 + step3 + resultCard + notes);
+  }
+
+  function renderActions() {
+    const p = S.pre;
+    const b = S.busy;
+    const q = p ? p.quote : null;
+    const prog = S.progress ? `领取中 ${S.progress.i}/${S.progress.n}` : '';
+    const daiShort = p && p.h > 0n && q.total > 0n && p.daiBal < q.total;
+    const canActivate = !b && p && p.h > 0n && !daiShort;
+    const emissionPending = p && p.total > 0n;
+    const unlockPending = p && p.unlockable > 0n;
+    const claimPending = emissionPending || unlockPending;
+    const locked = p && p.lockedCount > 0 && !unlockPending;
+
+    let cta = '一键领取';
+    if (p && !emissionPending && unlockPending) cta = `领取解锁 ${fmt(p.unlockable, 6)}`;
+    else if (p && emissionPending && unlockPending) cta = '一键领取 · 排放 + 解锁';
+    if (b && S.progress) cta = prog;
+
+    let title = '连接钱包开始';
+    let sub = '连上后自动预检三笔可领金额';
+    if (!p && S.account) { title = '正在读取链上数据'; sub = '稍候，正在拉取三笔可领额度'; }
+    if (p) {
+      if (emissionPending && unlockPending) { title = '下一步 · 领取排放与解锁'; sub = '排放三笔 + 到期解锁一起领，免费'; }
+      else if (emissionPending) { title = '下一步 · 领取排放'; sub = '三笔一起领，免费，只付 gas'; }
+      else if (unlockPending) { title = '下一步 · 领取解锁'; sub = `可领 ${fmt(p.unlockable, 6)} AiLGNS`; }
+      else if (p.h > 0n) { title = '下一步 · 涡轮激活'; sub = daiShort ? 'DAI 不足，先补余额或降低上限' : `需付约 ${fmt(q.total, 2)} DAI · 锁 ${Math.round(Number(p.lockSeconds || 86400) / 3600)}h`; }
+      else { title = '暂无可操作额度'; sub = '有 Power 累积或 LP 空投后再回来'; }
+    }
+
+    setHtml('actions', `
+      <b class="dockT">${b ? '处理中，请在钱包确认…' : title}</b>
+      <span class="dockSub">${sub}</span>
+      <div class="dockActs">
+        ${!p ? `<button class="cta" data-act="connect" ${S.account ? 'disabled' : ''}>${S.account ? '读取中…' : '连接钱包'}</button>` : `
+        <button class="cta${claimPending ? '' : ' tonal'}" data-act="claim" ${b || !claimPending ? 'disabled' : ''}>${cta}</button>
+        <button class="cta ${claimPending ? 'tonal' : 'vio'}" data-act="activate" ${canActivate ? '' : 'disabled'}>${daiShort ? 'DAI 不足' : `确认激活${p.h > 0n ? ` ${fmt(p.h, 6)}` : ''}`}</button>`}
+      </div>
+      <div class="dockLinks">
+        <button class="link" data-act="refresh" ${b ? 'disabled' : ''}>刷新</button>
+        ${locked ? `<span class="cd">锁仓中 · <b id="cdownBtn">${fmtCountdown(p.nextUnlock)}</b> 后解锁</span>` : ''}
+      </div>
+    `);
+    el('actions').querySelectorAll('[data-act]').forEach((btn) => {
+      btn.onclick = () => {
+        const a = btn.getAttribute('data-act');
+        if (a === 'connect') connect();
+        if (a === 'claim') runClaims();
+        if (a === 'activate') runActivate();
+        if (a === 'refresh') refresh();
+      };
+    });
+  }
+
+  function fmtCountdown(unixSec) {
+    if (!unixSec) return '—';
+    const left = Number(unixSec) - Math.floor(Date.now() / 1000);
+    if (left <= 0) return '可领取';
+    const h = Math.floor(left / 3600);
+    const m = Math.floor((left % 3600) / 60);
+    const sec = left % 60;
+    return `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+  }
+
+  function tickCountdown() {
+    const p = S.pre;
+    if (!p) return;
+    const txt = fmtCountdown(p.nextUnlock);
+    ['cdown', 'cdownBtn'].forEach((id) => {
+      const node = document.getElementById(id);
+      if (node) node.textContent = txt;
+    });
+    if (p.nextUnlock && Number(p.nextUnlock) <= Math.floor(Date.now() / 1000)) {
+      const now = Date.now();
+      if (!S.lockCheckAt || now - S.lockCheckAt > 15_000) {
+        S.lockCheckAt = now;
+        log('涡轮锁仓到期，正在刷新可领取状态…');
+        refresh(false).catch(() => {});
+      }
+    }
+  }
+
+  function render() {
+    renderStatus();
+    renderBody();
+    renderActions();
+  }
+
+  async function refresh(withConnect) {
+    // 并发去重：自动连接、切链、定时刷新撞在一起时只跑一次
+    if (S.inflight) return S.inflight;
+    S.inflight = doRefresh(withConnect).finally(() => { S.inflight = null; });
+    return S.inflight;
+  }
+
+  async function doRefresh(withConnect) {
+    try {
+      S.fetching = true;
+      if (S.pre) renderStatus();
+      if (withConnect) {
+        S.account = (await connect()).toLowerCase();
+      } else {
+        const e = eth();
+        if (!e) { banner('未检测到浏览器钱包。请安装 MetaMask / OKX Wallet 后刷新本页。'); return; }
+        const accts = await e.request({ method: 'eth_accounts' });
+        if (!accts || !accts.length) { render(); return; }
+        S.account = accts[0].toLowerCase();
+      }
+      paintWallet();
+      render(); // 先出骨架屏，读取完成后再替换为真实数据
+      S.pre = await preflight(S.account);
+      if (S.pre && !S.pre.chainOk) {
+        try {
+          await ensureChain();
+          S.pre = await preflight(S.account);
+        } catch (_) {}
+      }
+      if (S.pre && !S.pre.chainOk) {
+        banner('钱包当前不在 Anubis Chain（6714）。请在钱包里切换网络，或点右上角「连接钱包」重试。');
+      } else {
+        banner(null);
+      }
+      render();
+    } catch (e) {
+      banner(shortErr(e));
+    } finally {
+      S.fetching = false;
+      renderStatus();
+    }
+  }
+
+  function confirmSheet({ title, body, okText = '确认', cancelText = '取消' }) {
+    return new Promise((resolve) => {
+      el('mTitle').textContent = title;
+      el('mBody').innerHTML = body;
+      el('mActs').innerHTML = `
+        <button class="line" data-m="0">${esc(cancelText)}</button>
+        <button data-m="1">${esc(okText)}</button>`;
+      el('modal').classList.add('on');
+      const prevFocus = document.activeElement;
+      const focusables = () => Array.from(el('mActs').querySelectorAll('button'));
+      try { focusables()[1].focus(); } catch (_) {}
+      const onKey = (e) => {
+        if (e.key === 'Escape') { done(false); return; }
+        if (e.key !== 'Tab') return;
+        const f = focusables();
+        if (!f.length) return;
+        const first = f[0], last = f[f.length - 1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      };
+      document.addEventListener('keydown', onKey);
+      const done = (v) => {
+        if (document.removeEventListener) document.removeEventListener('keydown', onKey);
+        el('modal').classList.remove('on');
+        el('mActs').innerHTML = '';
+        el('modal').onclick = null;
+        try { if (prevFocus && prevFocus.focus) prevFocus.focus(); } catch (_) {}
+        resolve(v);
+      };
+      el('mActs').querySelectorAll('[data-m]').forEach((b) => {
+        b.onclick = () => done(b.getAttribute('data-m') === '1');
+      });
+      el('modal').onclick = (e) => { if (e.target === el('modal')) done(false); };
+    });
+  }
+
+  function banner(msg) {
+    const b = el('banner');
+    if (!msg) { b.style.display = 'none'; return; }
+    b.style.display = 'block';
+    b.innerHTML = `<b>提示：</b>${esc(msg)}`;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 设置                                                               */
+  /* ------------------------------------------------------------------ */
+
+  function bindSettings() {
+    const KEY_OPEN = 'helix.web.cfgOpen';
+    const syncSum = () => {
+      const slip = (Number(cfg.slippageBps) / 100).toFixed(2).replace(/\.00$/, '');
+      el('cfgSum').textContent = `${slip}% · ${cfg.auto ? (cfg.autoAt || '00:10') + ' 自动' : '定时关'}`;
+    };
+    const setOpen = (v) => {
+      const card = el('cfgCard');
+      if (!card) return;
+      if (card.classList) { if (v) card.classList.remove('collapsed'); else card.classList.add('collapsed'); }
+      el('cfgToggle').setAttribute('aria-expanded', v ? 'true' : 'false');
+      try { localStorage.setItem(KEY_OPEN, v ? '1' : '0'); } catch (_) {}
+    };
+    let cfgOpen = false;
+    try { cfgOpen = localStorage.getItem(KEY_OPEN) === '1'; } catch (_) {}
+    setOpen(cfgOpen);
+    el('cfgToggle').onclick = () => setOpen(el('cfgCard').classList.contains('collapsed'));
+    el('cfgToggle').onkeydown = (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); el('cfgToggle').onclick(); }
+    };
+
+    el('cfgSlip').value = String(cfg.slippageBps);
+    el('cfgMax').value = cfg.maxActivate || '';
+    el('cfgDl').value = String(cfg.deadlineSec);
+    el('cfgAt').value = cfg.autoAt || '00:10';
+    el('cfgAuto').checked = !!cfg.auto;
+
+    const mark = () => {
+      el('cfgState').textContent = '已保存';
+      el('cfgState').className = 'pill';
+    };
+    const onSave = () => {
+      cfg.slippageBps = Math.min(300, Math.max(0, Number(el('cfgSlip').value) || 100));
+      cfg.maxActivate = el('cfgMax').value.trim();
+      cfg.deadlineSec = Math.min(1800, Math.max(60, Number(el('cfgDl').value) || 300));
+      cfg.autoAt = el('cfgAt').value || '00:10';
+      cfg.auto = el('cfgAuto').checked;
+      saveCfg();
+      mark();
+      syncSum();
+      log(`设置已保存：滑点 ${cfg.slippageBps} bps，自动领取 ${cfg.auto ? cfg.autoAt : '关闭'}`, 'ok');
+    };
+
+    const rb = el('btnRevoke');
+    if (rb) rb.onclick = () => revoke();
+    ['cfgSlip', 'cfgMax', 'cfgDl', 'cfgAt'].forEach((id) => el(id).addEventListener('change', onSave));
+    el('cfgAuto').addEventListener('change', onSave);
+    syncSum();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 启动                                                               */
+  /* ------------------------------------------------------------------ */
+
+  function boot() {
+    if (typeof ethers === 'undefined') {
+      banner('ethers.js 未加载：请确认 ethers.umd.min.js 与 index.html 在同一目录。');
+      return;
+    }
+
+    bindSettings();
+    render();
+    renderLog();
+
+    // 页面一打开就并行预热：当天 day + 公共 RPC 连接，和钱包授权同时进行
+    prefetchDay();
+    warmupRpc();
+
+    el('btnConnect').onclick = async () => {
+      try {
+        await refresh(true);
+      } catch (e) {
+        banner(shortErr(e));
+      }
+    };
+
+    if (!eth()) banner('未检测到浏览器钱包。请安装 MetaMask / OKX Wallet 后刷新本页。');
+
+    if (eth() && eth().on) {
+      eth().on('chainChanged', () => { S.pre = null; render(); refresh(); });
+      eth().on('accountsChanged', () => { S.account = null; S.pre = null; el('btnConnect').textContent = '连接钱包'; render(); refresh(); });
+    }
+
+    if (!eth()) {
+      refresh();
+      log('未检测到钱包：请用安装好钱包的浏览器打开本页', 'err');
+    } else {
+      log('打开页面，正在自动连接钱包…');
+      refresh(true).then(() => {
+        if (S.account) log(`钱包已连接 ${short(S.account)}`, 'ok');
+      }).catch((e) => {
+        banner(shortErr(e));
+        log(`自动连接失败：${shortErr(e)}`, 'err');
+      });
+    }
+
+    setInterval(tickCountdown, 1_000);
+    setInterval(() => { tickAuto().catch(() => {}); }, 30_000);
+    setInterval(() => { if (!S.busy && !document.hidden) refresh().catch(() => {}); }, 60_000);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot, { once: true });
+  } else {
+    boot();
+  }
+})();
