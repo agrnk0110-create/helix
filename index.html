@@ -2,8 +2,8 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://rpc2.anubispace.org https://rpc.anubispace.org https://awakehelix.io; base-uri 'none'; form-action 'none'">
 <meta name="robots" content="noindex,nofollow,noarchive">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://rpc2.anubispace.org https://rpc.anubispace.org https://awakehelix.io; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#f2f4ff">
@@ -108,6 +108,18 @@
   .fstep.done b { color: var(--ok); }
   .fstep.done small { color: #7fb79a; }
   .farrow { color: #ccd2e2; font-size: 12px; }
+
+  /* AiLGNS 分布横条 */
+  .asbar { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; margin: 12px 0; padding: 10px 16px 11px; box-shadow: 0 1px 2px rgba(16,27,44,.04); }
+  .asbar:empty { display: none; }
+  .asbar .abt { display: flex; justify-content: space-between; align-items: baseline; }
+  .asbar .abt span { font-size: 11px; font-weight: 700; color: var(--txt); letter-spacing: .2px; }
+  .asbar .abt b { font-size: 11.5px; font-weight: 750; color: var(--txt); font-variant-numeric: tabular-nums; }
+  .asbar .abc { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 7px; }
+  .asbar .abc > div { min-width: 0; padding-left: 14px; border-left: 1px solid #eef0fa; }
+  .asbar .abc > div:first-child { padding-left: 0; border-left: 0; }
+  .asbar .abc span { display: block; font-size: 9.5px; color: var(--dim2); letter-spacing: .3px; }
+  .asbar .abc b { display: block; margin-top: 2px; font-size: 13px; font-weight: 750; color: var(--txt); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .sh .st { margin-left: auto; font-size: 10.5px; color: var(--dim2); white-space: nowrap; }
 
   /* 步骤卡 */
@@ -418,6 +430,7 @@
     <div class="heroFoot"><div class="status" id="status"></div></div>
   </section>
 
+  <div id="assetbar" class="asbar"></div>
   <div id="flow"></div>
 
   <div class="banner" id="banner" style="display:none"></div>
@@ -485,7 +498,7 @@
 
   <footer>
     只调用浏览器钱包，不保存私钥 · 链 <a href="https://anubisscan.io" target="_blank" rel="noreferrer">Anubis 6714</a> ·
-    数据 <a href="https://awakehelix.io" target="_blank" rel="noreferrer">awakehelix.io</a> · v0.6.1
+    数据 <a href="https://awakehelix.io" target="_blank" rel="noreferrer">awakehelix.io</a> · v0.6.2
   </footer>
 </div>
 

@@ -18,6 +18,7 @@
 
   const ADDR = {
     DAI: '0x83fd06F0846d9D90B3016bF670Efe2E0B11cDe14',
+    AILGNS: '0x256EdB652db43E721EC6A12B6b51b6967D3bb8cB',
     VAULT: '0x3DEea5f638cA0dFb03A0873CF4c0b90BA50E1aA2',
     TURBINE: '0xE884A336550a4482Ca6A17A3F93aa30Ed4eD9BaD',
     LP: '0xf0e9eC153F68bfa2Fc8C76165db2b80579DCB217',
@@ -98,7 +99,7 @@
   const cfg = loadCfg();
   function saveCfg() { try { localStorage.setItem(KEY_CFG, JSON.stringify(cfg)); } catch {} }
 
-  const VERSION = '0.6.1';
+  const VERSION = '0.6.2';
 
   const S = {
     account: null, pre: null, busy: false, progress: null,
@@ -151,6 +152,7 @@
       turbine: new ethers.Contract(ADDR.TURBINE, ABI.turbine, prov),
       lp: new ethers.Contract(ADDR.LP, ABI.lp, prov),
       dai: new ethers.Contract(ADDR.DAI, ABI.erc20, prov),
+      ailgns: new ethers.Contract(ADDR.AILGNS, ABI.erc20, prov),
     };
   }
   async function getSigner() {
@@ -265,7 +267,7 @@
       account, day: null, chainOk: false, at: t0, ms: 0,
       staticAmount: 0n, dynamicAmount: 0n, dynamicGross: 0n, lpAmount: 0n, total: 0n, grossTotal: 0n,
       proof: null, useRoot: false,
-      daiBal: 0n, allowance: 0n,
+      daiBal: 0n, allowance: 0n, walletAilgns: 0n,
       quote: { buy: 0n, fee: 0n, total: 0n }, quoteBase: 0n, quoteIsEstimate: false,
       h: 0n, feeBps: 0n, lockSeconds: 0n, unlockIds: [], unlockable: 0n, notes: [],
       locks: [], lockCount: 0, lockedCount: 0, lockedAmount: 0n, nextUnlock: 0,
@@ -277,14 +279,14 @@
     } catch (_) { out.chainOk = false; }
 
     await withRead(async (prov) => {
-      const { vault, turbine, lp, dai } = contracts(prov);
+      const { vault, turbine, lp, dai, ailgns } = contracts(prov);
       const rd = (label, p, fb) => Promise.resolve(p).catch((e) => { out.notes.push(`${label}读取失败：${shortErr(e)}`); return fb; });
 
       // proof 单独起跑，不阻塞主流程（该接口实测可到 5s）
       const proofP = fetchProof(account).catch(() => null);
 
       // 第一轮：11 个链上读取全部并发（原来是 12 次串行往返）
-      const [day, pending, usable, lpAmt, h, daiBal, allowance, feeBps, lockSeconds, rootInfo, credited, claimable, lockIdsRaw] = await Promise.all([
+      const [day, pending, usable, lpAmt, h, daiBal, allowance, walletAilgns, feeBps, lockSeconds, rootInfo, credited, claimable, lockIdsRaw] = await Promise.all([
         fetchDayCached(),
         rd('个人排放', vault.pendingOf(account), 0n),
         rd('排放额度', vault.usableCreditsOf(account), 0n),
@@ -292,6 +294,7 @@
         rd('Turbine', turbine.claimedBalance(account), 0n),
         rd('DAI 余额', dai.balanceOf(account), 0n),
         rd('DAI 授权', dai.allowance(account, ADDR.TURBINE), 0n),
+        rd('钱包 AiLGNS', ailgns.balanceOf(account), 0n),
         rd('手续费', turbine.feeBps(), 0n),
         rd('锁定期', turbine.lockSeconds(), 0n),
         rd('排放根', vault.currentRoot(), null),
@@ -300,7 +303,7 @@
         rd('锁仓', turbine.locksOf(account), []),
       ]);
 
-      Object.assign(out, { day, h, daiBal, allowance, feeBps, lockSeconds, lpAmount: lpAmt, unlockable: claimable });
+      Object.assign(out, { day, h, daiBal, allowance, walletAilgns, feeBps, lockSeconds, lpAmount: lpAmt, unlockable: claimable });
 
       // 第二轮：依赖第一轮结果的模拟/报价，同样并发
       const jobs = [];
@@ -795,6 +798,7 @@
     const p = S.pre;
     if (!p) {
       setHtml('flow', '');
+      setHtml('assetbar', '');
       setHtml('kpis', S.fetching ? `
         ${kpiSkeleton('待领取')}${kpiSkeleton('涡轮待激活')}${kpiSkeleton('需付')}${kpiSkeleton('下次解锁')}
       ` : `
@@ -832,7 +836,7 @@
     const kpis = `
       ${kpi('待领取', fmt(p.grossTotal, 6), 'AiLGNS', p.unlockable > 0n ? `另 ${fmt(p.unlockable, 4)} 可解锁` : `${okCount}/3 笔有额度`)}
       ${kpi('涡轮待激活', fmt(p.h, 6), 'AiLGNS', p.h > 0n ? '可激活' : '暂无')}
-      ${kpi(q.total > 0n ? (p.quoteIsEstimate ? '预计需付' : '需付') : '需付', q.total > 0n ? fmt(q.total, 4) : '—', q.total > 0n ? 'DAI' : '', q.total > 0n ? '含手续费' : '无需激活')}
+      ${kpi(q.total > 0n ? (p.quoteIsEstimate ? '预计需付' : '需付') : '需付', q.total > 0n ? fmt(q.total, 4) : '—', q.total > 0n ? 'DAI' : '', q.total > 0n ? (enough ? `余额 ${fmt(p.daiBal, 2)} DAI` : `余额 ${fmt(p.daiBal, 2)} DAI · 差 ${fmt(q.total - p.daiBal, 2)}`) : (p.daiBal > 0n ? `余额 ${fmt(p.daiBal, 2)} DAI` : '无需激活'), q.total > 0n ? (enough ? 'ok' : 'bad') : '')}
       ${kpi('下次解锁', p.lockedCount > 0 ? fmtCountdown(p.nextUnlock) : '—', '', p.lockedCount > 0 ? `${p.lockedCount} 笔锁仓中` : '无锁仓')}
     `;
 
@@ -888,6 +892,13 @@
     </div>`;
     setHtml('flow', flow);
     setHtml('kpis', kpis);
+    const asbar = `<div class="abt"><span>AiLGNS 分布</span><b>合计 ${fmt(p.walletAilgns + p.h + p.lockedAmount, 6)}</b></div>
+      <div class="abc">
+        <div><span>钱包</span><b>${fmt(p.walletAilgns, 6)}</b></div>
+        <div><span>待激活</span><b>${fmt(p.h, 6)}</b></div>
+        <div><span>锁仓</span><b>${fmt(p.lockedAmount, 6)}</b></div>
+      </div>`;
+    setHtml('assetbar', p.walletAilgns > 0n || p.h > 0n || p.lockedAmount > 0n ? asbar : '');
     setHtml('body', step1 + step2 + step3 + resultCard + notes);
   }
 
