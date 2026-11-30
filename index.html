@@ -115,9 +115,8 @@
   .asbar .abt { display: flex; justify-content: space-between; align-items: baseline; }
   .asbar .abt span { font-size: 11px; font-weight: 700; color: var(--txt); letter-spacing: .2px; }
   .asbar .abt b { font-size: 11.5px; font-weight: 750; color: var(--txt); font-variant-numeric: tabular-nums; }
-  .asbar .abc { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 7px; }
-  .asbar .abc > div { min-width: 0; padding-left: 14px; border-left: 1px solid #eef0fa; }
-  .asbar .abc > div:first-child { padding-left: 0; border-left: 0; }
+  .asbar .abc { display: grid; grid-template-columns: repeat(3, auto); justify-content: start; column-gap: 56px; margin-top: 7px; }
+  .asbar .abc > div { min-width: 0; }
   .asbar .abc span { display: block; font-size: 9.5px; color: var(--dim2); letter-spacing: .3px; }
   .asbar .abc b { display: block; margin-top: 2px; font-size: 13px; font-weight: 750; color: var(--txt); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .sh .st { margin-left: auto; font-size: 10.5px; color: var(--dim2); white-space: nowrap; }
@@ -263,6 +262,9 @@
     .hero .sub { font-size: 10px; margin-top: 4px; }
     .hero .wallet { padding: 7px 12px; font-size: 11px; }
     .heroStats { grid-template-columns: 1fr 1fr; }
+    .asbar .abc { grid-template-columns: repeat(3, minmax(0, 1fr)); justify-content: stretch; column-gap: 0; }
+    .asbar .abc > div { padding-left: 12px; border-left: 1px solid #eef0fa; }
+    .asbar .abc > div:first-child { padding-left: 0; border-left: 0; }
     .heroStats > div { padding: 10px 16px 11px; border-top: 1px solid #e4e8f8; }
     .heroStats > div:nth-child(1), .heroStats > div:nth-child(2) { border-top: 0; }
     .heroStats > div:nth-child(3) { border-left: 0; }
