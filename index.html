@@ -7,6 +7,8 @@
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#f2f4ff">
+<link rel="preconnect" href="https://rpc2.anubispace.org" crossorigin>
+<link rel="dns-prefetch" href="https://rpc2.anubispace.org">
 <title>Awake Helix · 统一涡轮</title>
 <style>
   :root {
@@ -73,6 +75,7 @@
   .grid2 { display: grid; grid-template-columns: minmax(0, 1fr) 344px; gap: 14px; align-items: start; }
   .col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
   .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--shadow); }
+
 
   /* KPI：单卡四格 */
   .kpis, .stats {
@@ -337,6 +340,42 @@
     box-shadow: 0 0 0 3px rgba(22,163,74,.12);
   }
 
+  /* 状态条：有可领 / 暂无可领（始终一行，手机也不折叠） */
+  .nbar {
+    display: flex; align-items: center; gap: 12px; padding: 13px 22px;
+    border-top: 1px solid #e4e8f8;
+    background: linear-gradient(96deg, #eef0ff, #f7effd 62%, #fff0fa);
+  }
+  .nbar.zero { background: linear-gradient(96deg, #f7f8fc, #fbf8fe 62%, #fdf7fb); }
+  .nbar.idle { background: linear-gradient(96deg, #f5f7ff, #faf7ff 62%, #fdf7fc); }
+  .nbar.idle .nic { background: linear-gradient(135deg, #1930f7, #6c1ef1); }
+  .nbar.idle .nbtn { background: var(--grad-btn); color: #fff; }
+  .nbar .nic {
+    width: 36px; height: 36px; border-radius: 11px; flex: none;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 18px; font-weight: 800; color: #fff; line-height: 1;
+    background: var(--grad-btn); box-shadow: 0 6px 16px rgba(87, 52, 235, .26);
+  }
+  .nbar.zero .nic { background: linear-gradient(135deg, #6c1ef1, #c00bea); }
+  .nbar.skel .nic { background: #e6e9f5; box-shadow: none; }
+  .nbar .ntxt { flex: 1; min-width: 0; }
+  .nbar .ntxt b { display: block; font-size: 15px; font-weight: 780; letter-spacing: -.2px; color: #0f1a2b; }
+  .nbar .ntxt span {
+    display: block; font-size: 10.5px; color: #6b7689; margin-top: 1px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .nbar .nchip {
+    font-variant-numeric: tabular-nums; font-size: 11.5px; font-weight: 800;
+    color: #5b2be0; background: #fff; border: 1px solid #e2d9fb;
+    border-radius: 8px; padding: 6px 11px; white-space: nowrap; flex: none;
+  }
+  .nbar .nbtn {
+    font: inherit; font-size: 12px; font-weight: 700; color: #fff; border: 0; cursor: pointer;
+    background: var(--grad-btn); border-radius: 9px; padding: 9px 16px; white-space: nowrap; flex: none;
+    box-shadow: 0 6px 16px rgba(87, 52, 235, .26);
+  }
+  .nbar .nbtn:disabled { background: #eceef6; color: #9aa3b5; box-shadow: none; cursor: default; }
+
   /* 顶部汇总：环 + 三笔明细 + 成本栏（II） */
   .hII { display: grid; grid-template-columns: 168px 1fr; border-top: 1px solid #e4e8f8; position: relative; z-index: 1; }
   .hII .hring { display: flex; align-items: center; justify-content: center; padding: 14px; }
@@ -478,6 +517,7 @@
       <div class="sp"></div>
       <button class="wallet" id="btnConnect">连接钱包</button>
     </div>
+    <div class="nbar skel" id="nbar"></div>
     <div class="hII" id="kpis"></div>
     <div class="heroFoot"><div class="status" id="status"></div></div>
   </section>
@@ -550,7 +590,7 @@
 
   <footer>
     只调用浏览器钱包，不保存私钥 · 链 <a href="https://anubisscan.io" target="_blank" rel="noreferrer">Anubis 6714</a> ·
-    数据 <a href="https://awakehelix.io" target="_blank" rel="noreferrer">awakehelix.io</a> · v0.7.0
+    数据 <a href="https://awakehelix.io" target="_blank" rel="noreferrer">awakehelix.io</a> · v0.8.0
   </footer>
 </div>
 

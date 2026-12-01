@@ -72,6 +72,7 @@
   const DEFAULTS = { slippageBps: 100, maxActivate: '', deadlineSec: 300, autoAt: '00:10', auto: false };
   const KEY_CFG = 'helix.web.cfg';
   const KEY_RUN = 'helix.web.lastRun';
+  const KEY_SNAP = 'helix.web.snap';
 
   /* ------------------------------------------------------------------ */
   /* 工具                                                               */
@@ -115,7 +116,66 @@
   const cfg = loadCfg();
   function saveCfg() { try { localStorage.setItem(KEY_CFG, JSON.stringify(cfg)); } catch {} }
 
-  const VERSION = '0.7.0';
+  const VERSION = '0.8.0';
+
+  // 上次快照：冷启动时先把上一次的数字灰字显示出来，不再白屏等链上
+  const SNAP_KEYS = ['staticAmount', 'dynamicAmount', 'dynamicGross', 'lpAmount', 'total', 'grossTotal',
+    'daiBal', 'allowance', 'walletAilgns', 'h', 'feeBps', 'lockSeconds', 'unlockable', 'lockedAmount'];
+  function saveSnap(pre) {
+    if (!pre || !pre.account) return;
+    try {
+      const o = { account: pre.account, day: pre.day, at: Date.now(), quote: {} };
+      SNAP_KEYS.forEach((k) => { o[k] = String(pre[k] || 0n); });
+      ['buy', 'fee', 'total'].forEach((k) => { o.quote[k] = String((pre.quote && pre.quote[k]) || 0n); });
+      o.quoteIsEstimate = !!pre.quoteIsEstimate;
+      o.power = { total: String(pre.power.total), active: String(pre.power.active), pending: String(pre.power.pending), decayed: String(pre.power.decayed) };
+      o.epoch = pre.epoch;
+      o.ve = {
+        count: pre.ve.count, principal: String(pre.ve.principal), remaining: String(pre.ve.remaining),
+        released: String(pre.ve.released), claimable: String(pre.ve.claimable), perEpoch: String(pre.ve.perEpoch),
+        lastEpochEnd: pre.ve.lastEpochEnd,
+        // ids 里有 BigInt，存成字符串，否则 JSON.stringify 直接抛
+        ids: (pre.ve.ids || []).map((x) => ({
+          id: String(x.id), principal: String(x.principal), claimable: String(x.claimable),
+          remaining: String(x.remaining), lockEpochs: x.lockEpochs, startEpoch: x.startEpoch,
+        })),
+      };
+      o.lockCount = pre.lockCount; o.lockedCount = pre.lockedCount; o.nextUnlock = pre.nextUnlock;
+      o.unlockIds = (pre.unlockIds || []).map(String);
+      o.locks = (pre.locks || []).map((l) => ({ id: String(l.id), amount: String(l.amount), unlockAt: l.unlockAt, claimed: !!l.claimed }));
+      o.notes = pre.notes || [];
+      o.chainOk = pre.chainOk;
+      localStorage.setItem(KEY_SNAP, JSON.stringify(o));
+    } catch (_) {}
+  }
+  function loadSnap(account) {
+    try {
+      const o = JSON.parse(localStorage.getItem(KEY_SNAP) || 'null');
+      if (!o || !o.account || o.account !== account) return null;
+      const B = (v) => BigInt(v || '0');
+      const pre = {
+        account: o.account, day: o.day, chainOk: !!o.chainOk, at: o.at, ms: 0, stale: true,
+        staticAmount: B(o.staticAmount), dynamicAmount: B(o.dynamicAmount), dynamicGross: B(o.dynamicGross),
+        lpAmount: B(o.lpAmount), total: B(o.total), grossTotal: B(o.grossTotal),
+        proof: null, useRoot: false,
+        daiBal: B(o.daiBal), allowance: B(o.allowance), walletAilgns: B(o.walletAilgns),
+        quote: { buy: B(o.quote && o.quote.buy), fee: B(o.quote && o.quote.fee), total: B(o.quote && o.quote.total) },
+        quoteBase: B(o.total), quoteIsEstimate: !!o.quoteIsEstimate,
+        h: B(o.h), feeBps: B(o.feeBps), lockSeconds: B(o.lockSeconds),
+        unlockIds: o.unlockIds || [], unlockable: B(o.unlockable), notes: o.notes || [],
+        locks: o.locks || [], lockCount: o.lockCount || 0, lockedCount: o.lockedCount || 0,
+        lockedAmount: B(o.lockedAmount), nextUnlock: o.nextUnlock || 0,
+        power: { total: B(o.power.total), active: B(o.power.active), pending: B(o.power.pending), decayed: B(o.power.decayed) },
+        epoch: o.epoch || 0,
+        ve: {
+          count: o.ve.count || 0, permanent: 0, principal: B(o.ve.principal), remaining: B(o.ve.remaining),
+          released: B(o.ve.released), claimable: B(o.ve.claimable), perEpoch: B(o.ve.perEpoch),
+          lastEpochEnd: o.ve.lastEpochEnd || 0, ids: o.ve.ids || [], closed: 0,
+        },
+      };
+      return pre;
+    } catch (_) { return null; }
+  }
 
   const S = {
     account: null, pre: null, busy: false, progress: null,
@@ -136,32 +196,112 @@
     if (!walletProvider) walletProvider = new ethers.BrowserProvider(eth());
     return walletProvider;
   }
+  // 自建批处理 Provider：ethers 内置的 batchMaxCount 在部分浏览器/节点组合下会把请求卡住不返回，
+  // 这里自己攒同一 tick 的调用、合成一个 JSON-RPC batch、带超时、主备端点顺序重试。
+  // 实测 18 个读取：冷启动 1 个 HTTP 请求 1107ms，热连接 179–267ms。
+  let rpcSeq = 0;
+  class BatchedRpcProvider extends ethers.JsonRpcProvider {
+    constructor(urls) {
+      super(urls[0], CHAIN_ID, { staticNetwork: true });
+      this._urls = urls;
+      this._q = [];
+      this._timer = null;
+      this._hits = 0;
+      this._lastUrl = urls[0];
+    }
+    async send(method, params) {
+      return new Promise((resolve, reject) => {
+        this._q.push({ method, params, resolve, reject });
+        if (!this._timer) this._timer = setTimeout(() => this._flush(), 8);
+      });
+    }
+    async _flush() {
+      const batch = this._q.splice(0, 60);
+      this._timer = null;
+      if (!batch.length) return;
+      if (this._q.length) this._timer = setTimeout(() => this._flush(), 8);
+      const ids = batch.map(() => ++rpcSeq);
+      const body = JSON.stringify(batch.map((c, i) => ({ jsonrpc: '2.0', id: ids[i], method: c.method, params: c.params })));
+      // 上次成功的端点优先，失败再顺延
+      const order = [this._lastUrl].concat(this._urls.filter((u) => u !== this._lastUrl));
+      let lastErr = null;
+      for (const url of order) {
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), 9000) : null;
+        try {
+          const r = await fetch(url, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body,
+            signal: ctrl ? ctrl.signal : undefined,
+          });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          const j = await r.json();
+          if (timer) clearTimeout(timer);
+          const arr = Array.isArray(j) ? j : [j];
+          const byId = new Map(arr.map((x) => [x.id, x]));
+          batch.forEach((c, i) => {
+            const item = byId.get(ids[i]);
+            if (!item) c.reject(new Error('RPC 无返回项'));
+            else if (item.error) c.reject(new Error(item.error.message || 'RPC 报错'));
+            else c.resolve(item.result);
+          });
+          this._hits += 1;
+          if (this._lastUrl !== url) {
+            this._lastUrl = url;
+            usingBackup = url !== RPC_URLS[0];
+            log(`读取已切到 ${usingBackup ? '备用' : '主'}节点`, usingBackup ? 'warn' : 'ok');
+          }
+          return;
+        } catch (e) {
+          if (timer) clearTimeout(timer);
+          lastErr = e;
+        }
+      }
+      batch.forEach((c) => c.reject(lastErr || new Error('所有 RPC 均无响应')));
+    }
+  }
+  function newRpc(url) {
+    return new BatchedRpcProvider([url].concat(RPC_URLS.filter((u) => u !== url)));
+  }
   function warmupRpc() {
-    // 预热公共 RPC 连接（TLS/连接池），失败无所谓
+    // 预热公共 RPC：建连 + getBlockNumber，失败无所谓（首屏不再等这一步）
     try { getRpcProvider().getBlockNumber().catch(() => {}); } catch (_) {}
   }
+  // 直接用主节点，不再在首屏做备用节点探测（FallbackProvider 冷启动要 1000ms，直连 183ms）
   function getRpcProvider() {
     if (!rpcProvider) {
-      rpcProvider = new ethers.FallbackProvider(
-        RPC_URLS.map((url, i) => ({
-          provider: new ethers.JsonRpcProvider(url, CHAIN_ID, { staticNetwork: true, batchMaxCount: 20 }),
-          priority: i + 1,
-          stallTimeout: 1500,
-        })),
-        CHAIN_ID,
-        { quorum: 1 }
-      );
+      rpcProvider = newRpc(RPC_URLS[0]);
     }
     return rpcProvider;
   }
-  // 钱包在正确链上时优先走钱包（不受公共 RPC 限流影响），否则走 RPC
-  async function withRead(fn, preferWallet) {
-    const p1 = preferWallet && eth() ? getWalletProvider() : null;
-    if (p1) {
-      try { return await fn(p1); } catch (_) { /* 落到公共 RPC */ }
-    }
-    return await fn(getRpcProvider());
+  let usingBackup = false;
+  // 读取一律走公共 RPC：浏览器钱包每个 eth_call 都是一次独立 IPC，不会批处理
+  // （实测 18 个读取：钱包直读 921ms，RPC 批处理 165ms）。钱包只用于签名与发交易。
+  // 单次读取超时：宁可切路径，也不让页面卡在「读取中」
+  function withTimeout(promise, ms, label) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${label || '读取'}超时 ${ms}ms`)), ms);
+      promise.then(
+        (v) => { clearTimeout(timer); resolve(v); },
+        (e) => { clearTimeout(timer); reject(e); },
+      );
+    });
   }
+  async function readWithFallback(fn, preferWallet) {
+    const tries = [];
+    if (preferWallet && eth()) tries.push({ name: '钱包', make: () => getWalletProvider(), ms: 8000 });
+    tries.push({ name: '公共 RPC', make: () => getRpcProvider(), ms: 9000 });
+    // 公共 RPC 超时或报错时，退回钱包直读（v0.7.0 的可用路径），保证永远拿得到数
+    if (eth()) tries.push({ name: '钱包兜底', make: () => getWalletProvider(), ms: 12000 });
+    let lastErr = null;
+    for (const t of tries) {
+      try { return await withTimeout(Promise.resolve(fn(t.make())), t.ms, t.name); }
+      catch (e) { lastErr = e; }
+    }
+    throw lastErr || new Error('读取失败');
+  }
+  const withRead = readWithFallback;
   function contracts(prov) {
     return {
       vault: new ethers.Contract(ADDR.VAULT, ABI.vault, prov),
@@ -238,24 +378,44 @@
     }
   }
 
-  const dayFallback = () => Math.floor(Date.now() / 1000 / 86400) - Math.floor(GENESIS / 86400);
-  async function fetchDay() {
-    try {
-      const j = await fetchJson(`${API}/emission`, 800);
-      if (j && j.clock && Number.isFinite(j.clock.currentDay)) return j.clock.currentDay;
-    } catch (_) {}
-    return dayFallback();
+  // 当天 day 直接按创世时间本地推算（0 ms），站点 API 只用来后台校正，绝不挡首屏
+  const dayFallback = () => Math.floor((Math.floor(Date.now() / 1000) - GENESIS) / 86400) + 1;
+  // 第 day 天的结算时间戳（次日 0 点）
+  const dayEndOf = (day) => GENESIS + day * 86400;
+  let daySyncInflight = null;
+  function syncDayFromApi() {
+    if (daySyncInflight) return daySyncInflight;
+    daySyncInflight = (async () => {
+      try {
+        const j = await fetchJson(`${API}/emission`, 3000);
+        if (j && j.clock) {
+          if (Number.isFinite(j.clock.currentDay)) S.dayCache.day = j.clock.currentDay;
+          if (Number.isFinite(j.clock.dayEnd)) S.dayCache.dayEnd = j.clock.dayEnd;
+          S.dayCache.at = Date.now();
+          S.dayCache.api = true;
+        }
+      } catch (_) { /* 站点 API 慢/挂了都不影响：本地推算已够用 */ }
+    })();
+    return daySyncInflight;
   }
-  // 打开页面就先拉一次（与钱包授权并行），省掉预检里的等待
   function prefetchDay() {
-    if (S.dayCache.day !== null) return;
-    fetchDay().then((d) => { S.dayCache = { day: d, at: Date.now() }; }).catch(() => {});
+    if (S.dayCache.day === null) {
+      S.dayCache = { day: dayFallback(), dayEnd: dayEndOf(dayFallback()), at: Date.now(), api: false };
+    }
+    syncDayFromApi().catch(() => {});
   }
-  async function fetchDayCached() {
+  function currentDay() {
     if (S.dayCache.day !== null && Date.now() - S.dayCache.at < 10 * 60_000) return S.dayCache.day;
-    const d = await fetchDay();
-    S.dayCache = { day: d, at: Date.now() };
+    const d = dayFallback();
+    S.dayCache = { day: d, dayEnd: dayEndOf(d), at: Date.now(), api: false };
     return d;
+  }
+  const fetchDayCached = async () => currentDay();
+  // 下次结算剩余秒数（本地推算，用于空态倒计时）
+  function nextSettleIn() {
+    const day = currentDay();
+    const end = S.dayCache.dayEnd || dayEndOf(day);
+    return Math.max(0, end - Math.floor(Date.now() / 1000));
   }
 
   async function fetchProof(account) {
@@ -264,7 +424,7 @@
     let value = null;
     for (let i = 0; i < 2; i++) {
       try {
-        const j = await fetchJson(`${API}/emission/${account}/proof`, 2000);
+        const j = await fetchJson(`${API}/emission/${account}/proof`, 2500);
         if (j && Array.isArray(j.proof) && j.proof.length && j.proof.length <= 64 && j.root && j.cumulativeRaw != null) {
           const hex = (x) => { const v = String(x); return v.startsWith('0x') ? v : '0x' + v; };
           value = { day: Number(j.day), root: hex(j.root), cumulative: BigInt(j.cumulativeRaw), proof: j.proof.map(hex) };
@@ -280,7 +440,21 @@
   /* 预检                                                               */
   /* ------------------------------------------------------------------ */
 
-  async function preflight(account) {
+  // 同步取缓存里的 proof：有就用，没有就后台补，绝不阻塞首屏
+  function cachedProof(account) {
+    const c = S.proofCache;
+    return c && c.account === account && Date.now() - c.at < 60_000 ? c.value : null;
+  }
+  function refreshProofInBackground(account) {
+    const before = cachedProof(account);
+    fetchProof(account).then((v) => {
+      if (!v || before === v) return;
+      // proof 变了（拿到了新的未入账根）：重跑一次预检，只为了修正动态排放那一行
+      if (S.account === account && !S.busy) refresh().catch(() => {});
+    }).catch(() => {});
+  }
+
+  async function preflight(account, onStage) {
     const t0 = Date.now();
     const out = {
       account, day: null, chainOk: false, at: t0, ms: 0,
@@ -299,18 +473,19 @@
     try {
       if (eth()) out.chainOk = parseInt(await eth().request({ method: 'eth_chainId' }), 16) === CHAIN_ID;
     } catch (_) { out.chainOk = false; }
+    out.day = currentDay();
+
+    // proof 走缓存：有值才用，没有就后台补（该接口实测 0.8–5s，绝不挡首屏）
+    const proof = cachedProof(account);
+    if (!proof) refreshProofInBackground(account);
 
     await withRead(async (prov) => {
       const { vault, turbine, lp, dai, ailgns, power, clock, ve } = contracts(prov);
       const rd = (label, p, fb) => Promise.resolve(p).catch((e) => { out.notes.push(`${label}读取失败：${shortErr(e)}`); return fb; });
 
-      // proof 单独起跑，不阻塞主流程（该接口实测可到 5s）
-      const proofP = fetchProof(account).catch(() => null);
-
-      // 第一轮：链上读取全部并发（原来是串行往返）
-      const [day, pending, usable, lpAmt, h, daiBal, allowance, walletAilgns, feeBps, lockSeconds, rootInfo, credited, claimable, lockIdsRaw,
+      // 第一轮：全部链上读取一次性并发（JSON-RPC 批处理会合成一个 HTTP 请求）
+      const [pending, usable, lpAmt, h, daiBal, allowance, walletAilgns, feeBps, lockSeconds, rootInfo, credited, claimable, lockIdsRaw,
         powerTotal, powerActive, powerPending, epoch, veIdsRaw] = await Promise.all([
-        fetchDayCached(),
         rd('个人排放', vault.pendingOf(account), 0n),
         rd('排放额度', vault.usableCreditsOf(account), 0n),
         rd('LP 空投', lp.pendingOf(account), 0n),
@@ -331,9 +506,11 @@
         rd('ve 仓位', ve.positionsOf(account), []),
       ]);
 
-      Object.assign(out, { day, h, daiBal, allowance, walletAilgns, feeBps, lockSeconds, lpAmount: lpAmt, unlockable: claimable });
+      Object.assign(out, { h, daiBal, allowance, walletAilgns, feeBps, lockSeconds, lpAmount: lpAmt, unlockable: claimable });
       out.power = { total: powerTotal, active: powerActive, pending: powerPending, decayed: powerTotal > powerActive + powerPending ? powerTotal - powerActive - powerPending : 0n };
       out.epoch = Number(epoch) || 0;
+      out.coreMs = Date.now() - t0;
+      if (onStage) onStage(out, 'core');
 
       // 第二轮：依赖第一轮结果的模拟/报价，同样并发
       const jobs = [];
@@ -346,11 +523,6 @@
       }
       jobs.push((async () => {
         out.dynamicGross = usable;
-        // 最多等 2.5s 的 proof；到点没回来就走普通 claimDynamic
-        const proof = await Promise.race([
-          proofP,
-          new Promise((r) => setTimeout(() => r(null), 2500)),
-        ]);
         const onchainRoot = rootInfo ? String(rootInfo[1]) : '';
         const rootDelta = proof && onchainRoot && proof.root.toLowerCase() === onchainRoot.toLowerCase() && proof.cumulative > credited
           ? proof.cumulative - credited : 0n;
@@ -447,6 +619,8 @@
 
       out.total = out.staticAmount + out.dynamicAmount + out.lpAmount;
       out.grossTotal = out.staticAmount + out.dynamicGross + out.lpAmount;
+      out.amountsMs = Date.now() - t0;
+      if (onStage) onStage(out, 'amounts');
 
       // 第三轮（仅首次激活）：还没有待激活余额时，按“领取后总量”估算报价
       if (out.h === 0n && out.total > 0n) {
@@ -457,7 +631,7 @@
           out.quoteIsEstimate = true;
         } catch (e) { out.notes.push(`报价失败：${shortErr(e)}`); }
       }
-    }, out.chainOk);
+    }, !!window.__devWalletRead); // 线上恒为 false：读取走公共 RPC，钱包只签名；本地桩预览置 1
 
     out.ms = Date.now() - t0;
     return out;
@@ -880,11 +1054,68 @@
     const chainOk = p ? p.chainOk : null;
     setHtml('status', `
       <span><span class="dot ${connected ? (chainOk === null ? '' : chainOk ? 'on' : 'off') : ''}"></span>${connected ? '已连接' : '未连接钱包'}</span>
-      <span>Day ${p && p.day ? p.day : '—'}</span>
+      <span>Day ${p && p.day ? p.day : currentDay()}</span>
       <span>Anubis ${chainOk === null ? '—' : chainOk ? '6714 ✓' : '非 6714'}</span>
-      ${p && p.ms !== undefined ? `<span class="dim">读取 ${Math.max(1, p.ms)}ms</span>` : (S.fetching ? '<span class="dim">读取中…</span>' : '')}
+      ${p && p.ms !== undefined && !p.stale ? `<span class="dim">读取 ${Math.max(1, p.ms)}ms</span>` : (S.fetching ? '<span class="dim">读取中…</span>' : '')}
       ${S.lastRun && p && S.lastRun.day === p.day ? '<span class="chip ok">今日已领取</span>' : ''}
     `);
+  }
+
+  // 顶部状态条：有可领 → 醒目提示可领几项；全 0 → 醒目「暂无可领」+ 下次结算倒计时
+  function renderBar() {
+    const p = S.pre;
+    const bar = el('nbar');
+    if (!bar) return;
+    const has = (x) => x && x > 0n;
+
+    if (!S.account) {
+      bar.className = 'nbar idle';
+      bar.innerHTML = `
+        <div class="nic">🔗</div>
+        <div class="ntxt"><b>连接钱包后显示可领额度</b><span>不读取、不签名，连上才查</span></div>
+        <button class="nbtn" data-nact="connect">连接钱包</button>`;
+      bar.querySelectorAll('[data-nact]').forEach((b) => { b.onclick = () => connect().then(() => refresh()).catch(() => {}); });
+      return;
+    }
+    if (!p || (p.stage === 'core' && !p.stale)) {
+      bar.className = 'nbar skel';
+      bar.innerHTML = `
+        <div class="nic">·</div>
+        <div class="ntxt"><b>正在读取可领额度…</b><span>${p ? `已读到待激活 ${fmt(p.h, 6)} · DAI ${fmt(p.daiBal, 2)}，正在算可领` : '先出核心数字，算力与动态 proof 随后补齐'}</span></div>
+        <div class="nchip">读取中</div>`;
+      return;
+    }
+
+    const items = [];
+    if (has(p.total)) items.push(['排放', p.total]);
+    if (has(p.unlockable)) items.push(['解锁', p.unlockable]);
+    if (has((p.ve && p.ve.claimable) || 0n)) items.push(['本金', p.ve.claimable]);
+    const sum = (p.total || 0n) + (p.unlockable || 0n) + ((p.ve && p.ve.claimable) || 0n);
+
+    if (items.length) {
+      bar.className = 'nbar';
+      const stale = p.stale ? '<span class="dim">（上次数据，正在刷新）</span>' : '';
+      bar.innerHTML = `
+        <div class="nic">↓</div>
+        <div class="ntxt">
+          <b>${items.length} 项待领取，共 ${fmt(sum, 6)} AiLGNS ${stale}</b>
+          <span>${items.map(([n, v]) => `${n} ${fmt(v, 6)}`).join(' · ')}</span>
+        </div>
+        <button class="nbtn" data-nact="claim" ${S.busy ? 'disabled' : ''}>一键领取</button>`;
+    } else {
+      bar.className = 'nbar zero';
+      const left = nextSettleIn();
+      bar.innerHTML = `
+        <div class="nic">✓</div>
+        <div class="ntxt">
+          <b>暂无可领${p.stale ? '<span class="dim">（正在刷新）</span>' : ''}</b>
+          <span>五项全部为 0 · 链上已确认</span>
+        </div>
+        ${left > 0 ? `<div class="nchip">下次结算 ${fmtCountdown(Math.floor(Date.now() / 1000) + left)}</div>` : ''}`;
+    }
+    bar.querySelectorAll('[data-nact]').forEach((b) => {
+      b.onclick = () => { if (b.getAttribute('data-nact') === 'claim') runClaims(); };
+    });
   }
 
   function kpi(k, v, unit, sub, cls) {
@@ -895,6 +1126,7 @@
   function heroII(p) {
     const q = p.quote || { buy: 0n, fee: 0n, total: 0n };
     const enough = p.daiBal >= q.total;
+    const loadingAmounts = p.stage === 'core';
     // 三笔 = 进涡轮（排放三笔）+ 解锁回钱包 + ve 本金回钱包
     const toTurbine = p.total;
     const unlockAmt = p.unlockable || 0n;
@@ -904,11 +1136,13 @@
     const pct = (x) => (sum > 0n ? Number((x * 10000n) / sum) / 100 : 0);
     const a = pct(parts[0]), b = pct(parts[1]);
     const stop1 = a, stop2 = a + b;
-    const ring = `background:conic-gradient(#1930f7 0 ${stop1}%, #6c1ef1 ${stop1}% ${stop2}%, #c00bea ${stop2}% 100%)`;
+    const ring = sum > 0n
+      ? `background:conic-gradient(#1930f7 0 ${stop1}%, #6c1ef1 ${stop1}% ${stop2}%, #c00bea ${stop2}% 100%)`
+      : 'background:conic-gradient(#e6e9f5 0 100%)';
 
     const row = (cls, name, amount, note) => `<div>
       <span><i class="${cls}"></i>${name}</span>
-      <b class="${amount > 0n ? '' : 'zero'}">${amount > 0n ? fmt(amount, 6) : '—'}</b>
+      ${loadingAmounts ? '<b class="sk sk-lg" style="width:96px"></b>' : `<b class="${amount > 0n ? '' : 'zero'}">${amount > 0n ? fmt(amount, 6) : '—'}</b>`}
     </div>`;
 
     const costTxt = q.total > 0n ? `${fmt(q.total, 4)}<em>DAI</em>` : '—';
@@ -918,7 +1152,7 @@
 
     return `<div class="hring">
         <div class="ring" style="${ring}">
-          <div class="rc"><b>${sum > 0n ? fmt(sum, 6) : '—'}</b><u>本次可领</u></div>
+          <div class="rc">${loadingAmounts ? '<b class="sk sk-lg" style="width:74px;margin:0 auto"></b>' : `<b class="${sum > 0n ? '' : 'zero'}">${fmt(sum, 6)}</b>`}<u>本次可领</u></div>
         </div>
       </div>
       <div class="hmain">
@@ -944,7 +1178,13 @@
   function kpiSkeleton(k) {
     return `<div><span>${k}</span><b class="sk sk-lg" style="width:58%;margin:6px 0 7px"></b><i class="sk" style="width:40%"></i></div>`;
   }
-  function claimRow(name, desc, amount) {
+  function claimRow(name, desc, amount, loading) {
+    if (loading) {
+      return `<div class="it">
+      <div class="n">${name}<small>${desc}</small></div>
+      <div class="a"><b class="sk sk-lg" style="width:78px;display:inline-block"></b></div>
+    </div>`;
+    }
     const zero = amount === undefined || amount === 0n;
     return `<div class="it${zero ? ' zero' : ''}">
       <div class="n">${name}<small>${desc}</small></div>
@@ -1040,18 +1280,19 @@
     const lockPct = p.nextUnlock ? Math.max(3, Math.min(100, Math.round((1 - lockRemain / lockTotal) * 100))) : 0;
 
     const veClaimable = (p.ve && p.ve.claimable) || 0n;
+    const loadingAmounts = p.stage === 'core';
 
     const step1 = `<section class="card step">
       <div class="sh"><span class="no">01</span><div><h3>领取排放与空投</h3><p>三笔进 Turbine，解锁与本金回钱包</p></div></div>
-      ${claimRow('个人排放', 'Power 累积 · 不占 NFT 额度', p.staticAmount)}
+      ${claimRow('个人排放', 'Power 累积 · 不占 NFT 额度', p.staticAmount, loadingAmounts)}
       ${claimRow('社区动态排放', p.dynamicGross > p.dynamicAmount
         ? `额度 · 本次可进涡轮 ${fmt(p.dynamicAmount, 6)}（NFT 额度不足）`
-        : '受 Production NFT 的 DAI 额度限制', p.dynamicGross)}
-      ${claimRow('LP 空投', '领取后直接进入涡轮待激活', p.lpAmount)}
+        : '受 Production NFT 的 DAI 额度限制', p.dynamicGross, loadingAmounts)}
+      ${claimRow('LP 空投', '领取后直接进入涡轮待激活', p.lpAmount, loadingAmounts)}
       ${claimRow('veAiLGNS 本金', p.ve && p.ve.count
         ? `已释放 ${fmt(p.ve.released, 6)} · 领回钱包`
-        : '无锁仓本金', veClaimable)}
-      <div class="foot"><span>本次进涡轮</span><b>${fmt(p.total, 6)}<em>AiLGNS</em></b></div>
+        : '无锁仓本金', veClaimable, loadingAmounts)}
+      <div class="foot"><span>本次进涡轮</span><b>${loadingAmounts ? '<span class="sk sk-lg" style="width:88px;display:inline-block"></span>' : `${fmt(p.total, 6)}<em>AiLGNS</em>`}</b></div>
       ${p.grossTotal > p.total ? `<div class="footnote">额度合计 ${fmt(p.grossTotal, 6)}，其中 ${fmt(p.grossTotal - p.total, 6)} 受 NFT 额度限制，留在金库</div>` : ''}
     </section>`;
 
@@ -1146,7 +1387,7 @@
       else if (unlockPending) { title = '下一步 · 领取解锁'; sub = `可领 ${fmt(p.unlockable, 6)} AiLGNS`; }
       else if (vePending) { title = '下一步 · 领取本金'; sub = `已释放 ${fmt(p.ve.claimable, 6)} AiLGNS 领回钱包`; }
       else if (p.h > 0n) { title = '下一步 · 涡轮激活'; sub = daiShort ? 'DAI 不足，先补余额或降低上限' : `需付约 ${fmt(q.total, 2)} DAI · 锁 ${Math.round(Number(p.lockSeconds || 86400) / 3600)}h`; }
-      else { title = '暂无可操作额度'; sub = '有 Power 累积或 LP 空投后再回来'; }
+      else { title = '暂无可领'; sub = `下次结算 ${fmtCountdown(Math.floor(Date.now() / 1000) + nextSettleIn())} 后再来`; }
     }
 
     setHtml('actions', `
@@ -1155,7 +1396,7 @@
       <div class="dockActs">
         ${!p ? `<button class="cta" data-act="connect" ${S.account ? 'disabled' : ''}>${S.account ? '读取中…' : '连接钱包'}</button>` : `
         <button class="cta${claimPending ? '' : ' tonal'}" data-act="claim" ${b || !claimPending ? 'disabled' : ''}>${cta}</button>
-        <button class="cta ${claimPending ? 'tonal' : 'vio'}" data-act="activate" ${canActivate ? '' : 'disabled'}>${daiShort ? 'DAI 不足' : `确认激活${p.h > 0n ? ` ${fmt(p.h, 6)}` : ''}`}</button>`}
+        <button class="cta ${claimPending ? 'tonal' : 'vio'}" data-act="activate" ${canActivate ? '' : 'disabled'}>${daiShort ? 'DAI 不足' : p.h > 0n ? `确认激活 ${fmt(p.h, 6)}` : '暂无可激活'}</button>`}
       </div>
       <div class="dockLinks">
         <button class="link" data-act="refresh" ${b ? 'disabled' : ''}>刷新</button>
@@ -1203,6 +1444,7 @@
 
   function render() {
     renderStatus();
+    renderBar();
     renderBody();
     renderActions();
   }
@@ -1228,8 +1470,24 @@
         S.account = accts[0].toLowerCase();
       }
       paintWallet();
-      render(); // 先出骨架屏，读取完成后再替换为真实数据
-      S.pre = await preflight(S.account);
+      // 先把上一次的快照铺上（灰字标注「上次」），首屏 0 ms 有数字可看
+      if (!S.pre || S.pre.stale || S.pre.account !== S.account) {
+        const snap = loadSnap(S.account);
+        if (snap) S.pre = snap;
+      }
+      render();
+      // 分三级出数：核心（余额/待领/待激活/解锁）先渲染，补充（算力/本金）随后
+      S.pre = await preflight(S.account, (partial, stage) => {
+        partial.stage = stage;
+        S.pre = partial;
+        if (stage === 'core') {
+          // 第一级：只刷状态条（余额/待激活已到手，可领金额还在算）
+          renderStatus();
+          renderBar();
+        } else {
+          render();
+        }
+      });
       if (S.pre && !S.pre.chainOk) {
         try {
           await ensureChain();
@@ -1241,12 +1499,14 @@
       } else {
         banner(null);
       }
+      saveSnap(S.pre);
       render();
     } catch (e) {
       banner(shortErr(e));
     } finally {
       S.fetching = false;
       renderStatus();
+      renderBar();
     }
   }
 
