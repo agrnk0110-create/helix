@@ -22,6 +22,9 @@
     VAULT: '0x3DEea5f638cA0dFb03A0873CF4c0b90BA50E1aA2',
     TURBINE: '0xE884A336550a4482Ca6A17A3F93aa30Ed4eD9BaD',
     LP: '0xf0e9eC153F68bfa2Fc8C76165db2b80579DCB217',
+    POWER: '0x9E68F61E2615cc1D2C4a2D0026bFc1EBFdf68C1b',
+    VE: '0x52D7f7745D4Ba3dE6C3A0B503815878aeE7eDf14',
+    CLOCK: '0x6C5352E15A8327C3F44898FE220100Edc2989C58',
   };
 
   const ABI = {
@@ -46,6 +49,19 @@
       'function claimUnlocked(uint256[] ids)',
     ],
     lp: ['function pendingOf(address) view returns (uint256)', 'function claim() returns (uint256)'],
+    power: [
+      'function totalPowerOf(address) view returns (uint256)',
+      'function activePowerOf(address) view returns (uint256)',
+      'function pendingPowerOf(address) view returns (uint256)',
+    ],
+    clock: ['function currentEpoch() view returns (uint256)', 'function minLockEpochs() view returns (uint256)', 'function maxLockEpochs() view returns (uint256)'],
+    ve: [
+      'function positionsOf(address) view returns (uint256[])',
+      'function positions(uint256 id) view returns (address owner, uint8 kind, uint256 principal, uint256 startEpoch, uint256 lockEpochs, uint256 claimedPrincipal, bool closed)',
+      'function claimableOf(uint256 id) view returns (uint256)',
+      'function remainingPrincipalOf(uint256 id) view returns (uint256)',
+      'function claimUnlocked(uint256 id)',
+    ],
     erc20: [
       'function balanceOf(address) view returns (uint256)',
       'function allowance(address,address) view returns (uint256)',
@@ -99,7 +115,7 @@
   const cfg = loadCfg();
   function saveCfg() { try { localStorage.setItem(KEY_CFG, JSON.stringify(cfg)); } catch {} }
 
-  const VERSION = '0.6.2';
+  const VERSION = '0.7.0';
 
   const S = {
     account: null, pre: null, busy: false, progress: null,
@@ -153,6 +169,9 @@
       lp: new ethers.Contract(ADDR.LP, ABI.lp, prov),
       dai: new ethers.Contract(ADDR.DAI, ABI.erc20, prov),
       ailgns: new ethers.Contract(ADDR.AILGNS, ABI.erc20, prov),
+      power: new ethers.Contract(ADDR.POWER, ABI.power, prov),
+      clock: new ethers.Contract(ADDR.CLOCK, ABI.clock, prov),
+      ve: new ethers.Contract(ADDR.VE, ABI.ve, prov),
     };
   }
   async function getSigner() {
@@ -271,6 +290,9 @@
       quote: { buy: 0n, fee: 0n, total: 0n }, quoteBase: 0n, quoteIsEstimate: false,
       h: 0n, feeBps: 0n, lockSeconds: 0n, unlockIds: [], unlockable: 0n, notes: [],
       locks: [], lockCount: 0, lockedCount: 0, lockedAmount: 0n, nextUnlock: 0,
+      power: { total: 0n, active: 0n, pending: 0n, decayed: 0n },
+      epoch: 0,
+      ve: { count: 0, permanent: 0, principal: 0n, remaining: 0n, released: 0n, claimable: 0n, perEpoch: 0n, lastEpochEnd: 0, ids: [], closed: 0 },
     };
 
     // 钱包是否在正确链上（本地调用，几十毫秒），决定优先走钱包还是公共 RPC
@@ -279,14 +301,15 @@
     } catch (_) { out.chainOk = false; }
 
     await withRead(async (prov) => {
-      const { vault, turbine, lp, dai, ailgns } = contracts(prov);
+      const { vault, turbine, lp, dai, ailgns, power, clock, ve } = contracts(prov);
       const rd = (label, p, fb) => Promise.resolve(p).catch((e) => { out.notes.push(`${label}读取失败：${shortErr(e)}`); return fb; });
 
       // proof 单独起跑，不阻塞主流程（该接口实测可到 5s）
       const proofP = fetchProof(account).catch(() => null);
 
-      // 第一轮：11 个链上读取全部并发（原来是 12 次串行往返）
-      const [day, pending, usable, lpAmt, h, daiBal, allowance, walletAilgns, feeBps, lockSeconds, rootInfo, credited, claimable, lockIdsRaw] = await Promise.all([
+      // 第一轮：链上读取全部并发（原来是串行往返）
+      const [day, pending, usable, lpAmt, h, daiBal, allowance, walletAilgns, feeBps, lockSeconds, rootInfo, credited, claimable, lockIdsRaw,
+        powerTotal, powerActive, powerPending, epoch, veIdsRaw] = await Promise.all([
         fetchDayCached(),
         rd('个人排放', vault.pendingOf(account), 0n),
         rd('排放额度', vault.usableCreditsOf(account), 0n),
@@ -301,9 +324,16 @@
         rd('累计排放', vault.creditedCumulative(account), 0n),
         rd('可解锁', turbine.claimableOf(account), 0n),
         rd('锁仓', turbine.locksOf(account), []),
+        rd('累计算力', power.totalPowerOf(account), 0n),
+        rd('生效算力', power.activePowerOf(account), 0n),
+        rd('待生效算力', power.pendingPowerOf(account), 0n),
+        rd('当前 Epoch', clock.currentEpoch(), 0n),
+        rd('ve 仓位', ve.positionsOf(account), []),
       ]);
 
       Object.assign(out, { day, h, daiBal, allowance, walletAilgns, feeBps, lockSeconds, lpAmount: lpAmt, unlockable: claimable });
+      out.power = { total: powerTotal, active: powerActive, pending: powerPending, decayed: powerTotal > powerActive + powerPending ? powerTotal - powerActive - powerPending : 0n };
+      out.epoch = Number(epoch) || 0;
 
       // 第二轮：依赖第一轮结果的模拟/报价，同样并发
       const jobs = [];
@@ -380,6 +410,39 @@
           } catch (_) {}
         })());
       }
+      const veIds = Array.isArray(veIdsRaw) ? veIdsRaw : [];
+      if (veIds.length) {
+        jobs.push((async () => {
+          try {
+            const ids = veIds.slice(-20);
+            const rows = await Promise.all(ids.map((id) => Promise.all([
+              ve.positions(id).catch(() => null),
+              ve.claimableOf(id).catch(() => 0n),
+              ve.remainingPrincipalOf(id).catch(() => 0n),
+            ])));
+            ids.forEach((id, i) => {
+              const [pos, cl, rem] = rows[i];
+              if (!pos) return;
+              const kind = Number(pos[1]);
+              const principal = BigInt(pos[2]);
+              const lockEpochs = Number(pos[4]);
+              const closed = !!pos[6];
+              if (closed) { out.ve.closed += 1; return; }
+              // kind 1 = 永久销毁仓位：本金已烧掉不可赎，只算治理权重，不进「本金可领」
+              if (kind === 1) { out.ve.permanent = (out.ve.permanent || 0) + 1; return; }
+              out.ve.count += 1;
+              out.ve.principal += principal;
+              out.ve.remaining += BigInt(rem);
+              out.ve.claimable += BigInt(cl);
+              if (lockEpochs > 0) out.ve.perEpoch += principal / BigInt(lockEpochs);
+              out.ve.lastEpochEnd = Math.max(out.ve.lastEpochEnd || 0, Number(pos[3]) + lockEpochs);
+              out.ve.ids.push({ id, principal, claimable: BigInt(cl), remaining: BigInt(rem), lockEpochs, startEpoch: Number(pos[3]) });
+            });
+            // 已完成释放的本金 = 初始本金 - 未释放余额
+            out.ve.released = out.ve.principal > out.ve.remaining ? out.ve.principal - out.ve.remaining : 0n;
+          } catch (_) {}
+        })());
+      }
       await Promise.all(jobs);
 
       out.total = out.staticAmount + out.dynamicAmount + out.lpAmount;
@@ -435,15 +498,16 @@
       }
       if (pre.lpAmount > 0n) steps.push({ name: 'LP 空投', amount: pre.lpAmount, call: (c) => c.lp.claim() });
       if (pre.unlockable > 0n) steps.push({ name: '解锁锁仓', amount: pre.unlockable, kind: 'unlock' });
+      if (pre.ve && pre.ve.claimable > 0n) steps.push({ name: 'veAiLGNS 本金', amount: pre.ve.claimable, kind: 've' });
 
       if (!steps.length) {
-        log('今日三笔均为 0，也没有到期的锁仓', 'warn');
+        log('今日三笔均为 0，也没有到期的锁仓或本金', 'warn');
         toast('今日无可领取');
         return;
       }
 
-      const claimSteps = steps.filter((x) => x.kind !== 'unlock');
-      log(`共 ${steps.length} 项待领取，排放合计 ${fmt(pre.total, 6)} AiLGNS`);
+      const claimSteps = steps.filter((x) => !x.kind);
+      log(`共 ${steps.length} 项待领取，进涡轮 ${fmt(pre.total, 6)} AiLGNS`);
       const signer = await getSigner();
       const C = contracts(signer);
       let failed = null;
@@ -459,6 +523,10 @@
           if (s.kind === 'unlock') {
             const r = await claimUnlockedAll(C, account);
             if (!r.count) { rows[i].status = 'skip'; log('解锁：链上已无可领（可能刚被领过）', 'warn'); }
+            else { rows[i].status = 'ok'; rows[i].amount = r.amount; log(`${s.name} ✓ ${fmt(r.amount, 6)} AiLGNS`, 'ok'); }
+          } else if (s.kind === 've') {
+            const r = await claimVeUnlockedAll(C, account);
+            if (!r.count) { rows[i].status = 'skip'; log('本金：链上已无可领（可能刚被领过）', 'warn'); }
             else { rows[i].status = 'ok'; rows[i].amount = r.amount; log(`${s.name} ✓ ${fmt(r.amount, 6)} AiLGNS`, 'ok'); }
           } else {
             const tx = await s.call(C);
@@ -488,8 +556,8 @@
 
       if (claimSteps.length) S.lastRun = { day: S.pre.day, at: Date.now() };
       try { localStorage.setItem(KEY_RUN, JSON.stringify(S.lastRun)); } catch {}
-      log('领取完成，已进入 Turbine 待激活余额', 'ok');
-      toast(`领取完成 ${fmt(S.pre.h, 6)} AiLGNS 待激活`);
+      log('领取完成：排放进 Turbine，解锁与本金已回钱包', 'ok');
+      toast(`领取完成，${fmt(S.pre.h, 6)} AiLGNS 待激活`);
       if (S.pre.notes.length) log(S.pre.notes.join('；'), 'warn');
     } catch (e) {
       log(`执行失败：${shortErr(e)}`, 'err');
@@ -671,8 +739,47 @@
     return { count: sent, amount };
   }
 
-  async function revoke() {
-    if (S.busy) return;
+  /**
+   * veAiLGNS 本金领取：合约是 claimUnlocked(uint256 id) 单笔，没有批量版本。
+   * 逐个仓位预演（带 from，否则会被当成零地址调用而必然失败），只对可领的发交易。
+   */
+  async function claimVeUnlockedAll(C, account) {
+    const ids = Array.from(await C.ve.positionsOf(account)).map((x) => BigInt(x));
+    if (!ids.length) return { count: 0, amount: 0n };
+    const info = await Promise.all(ids.map((id) => Promise.all([
+      C.ve.positions(id).catch(() => null),
+      C.ve.claimableOf(id).catch(() => 0n),
+    ])));
+    const ready = [];
+    ids.forEach((id, i) => {
+      const [pos, cl] = info[i];
+      if (!pos) return;
+      if (pos[6]) return;            // closed
+      if (Number(pos[1]) === 1) return; // 永久销毁仓位，本金不可赎
+      if (BigInt(cl) > 0n) ready.push({ id, amount: BigInt(cl) });
+    });
+    if (!ready.length) return { count: 0, amount: 0n };
+
+    let sent = 0;
+    let amount = 0n;
+    for (const r of ready) {
+      try {
+        await C.ve.claimUnlocked.staticCall(r.id, { from: account });
+      } catch (e) {
+        log(`ve #${r.id} 不可领：${shortErr(e)}`, 'warn');
+        continue;
+      }
+      const tx = await C.ve.claimUnlocked(r.id);
+      log(`已发送 ${String(tx.hash).slice(0, 12)}… 等待确认`);
+      await tx.wait();
+      sent += 1;
+      amount += r.amount;
+      log(`ve 本金 #${r.id} ✓ ${fmt(r.amount, 6)} AiLGNS`, 'ok');
+    }
+    return { count: sent, amount };
+  }
+
+  async function revoke() {    if (S.busy) return;
     busy(true);
     try {
       const account = S.account || (await connect());
@@ -783,6 +890,57 @@
   function kpi(k, v, unit, sub, cls) {
     return `<div><span>${k}</span><b>${v}${unit ? `<em>${unit}</em>` : ''}</b>${sub ? `<i class="${cls || ''}">${sub}</i>` : ''}</div>`;
   }
+
+  // II 版顶部：左环（三笔构成）+ 中三行金额 + 右成本栏
+  function heroII(p) {
+    const q = p.quote || { buy: 0n, fee: 0n, total: 0n };
+    const enough = p.daiBal >= q.total;
+    // 三笔 = 进涡轮（排放三笔）+ 解锁回钱包 + ve 本金回钱包
+    const toTurbine = p.total;
+    const unlockAmt = p.unlockable || 0n;
+    const veAmt = (p.ve && p.ve.claimable) || 0n;
+    const parts = [toTurbine, unlockAmt, veAmt];
+    const sum = parts.reduce((a, b) => a + b, 0n);
+    const pct = (x) => (sum > 0n ? Number((x * 10000n) / sum) / 100 : 0);
+    const a = pct(parts[0]), b = pct(parts[1]);
+    const stop1 = a, stop2 = a + b;
+    const ring = `background:conic-gradient(#1930f7 0 ${stop1}%, #6c1ef1 ${stop1}% ${stop2}%, #c00bea ${stop2}% 100%)`;
+
+    const row = (cls, name, amount, note) => `<div>
+      <span><i class="${cls}"></i>${name}</span>
+      <b class="${amount > 0n ? '' : 'zero'}">${amount > 0n ? fmt(amount, 6) : '—'}</b>
+    </div>`;
+
+    const costTxt = q.total > 0n ? `${fmt(q.total, 4)}<em>DAI</em>` : '—';
+    const costSub = q.total > 0n
+      ? (enough ? `余额 ${fmt(p.daiBal, 2)} · 够` : `余额 ${fmt(p.daiBal, 2)} · 差 ${fmt(q.total - p.daiBal, 2)}`)
+      : (p.h > 0n ? '报价读取中' : '领取后再激活');
+
+    return `<div class="hring">
+        <div class="ring" style="${ring}">
+          <div class="rc"><b>${sum > 0n ? fmt(sum, 6) : '—'}</b><u>本次可领</u></div>
+        </div>
+      </div>
+      <div class="hmain">
+        <div class="hcol">
+          ${row('seg1', '待激活进涡轮', toTurbine)}
+          ${row('seg2', '解锁回钱包', unlockAmt)}
+          ${row('seg3', '本金回钱包', veAmt)}
+        </div>
+        <div class="hside">
+          <div>
+            <span>${p.quoteIsEstimate && q.total > 0n ? '预计需付' : '激活需付'}</span>
+            <b>${costTxt}</b>
+            <i class="${q.total > 0n ? (enough ? 'ok' : 'bad') : ''}">${costSub}</i>
+          </div>
+          <div>
+            <span>下次解锁</span>
+            <b class="cd2" id="cdown">${p.lockedCount > 0 ? fmtCountdown(p.nextUnlock) : '—'}</b>
+            <i>${p.lockedCount > 0 ? `${p.lockedCount} 笔锁仓中` : '无锁仓'}</i>
+          </div>
+        </div>
+      </div>`;
+  }
   function kpiSkeleton(k) {
     return `<div><span>${k}</span><b class="sk sk-lg" style="width:58%;margin:6px 0 7px"></b><i class="sk" style="width:40%"></i></div>`;
   }
@@ -794,25 +952,73 @@
     </div>`;
   }
 
+  // 未连接/读取中：与 heroII 同骨架的空态，避免布局跳动
+  function heroIdle(hint) {
+    const dim = () => '<b class="zero">—</b>';
+    return `<div class="hring">
+        <div class="ring" style="background:conic-gradient(#e6e9f5 0 100%)">
+          <div class="rc"><b>—</b><u>可领</u></div>
+        </div>
+      </div>
+      <div class="hmain">
+        <div class="hcol">
+          <div><span><i class="seg1"></i>待激活进涡轮</span>${dim()}</div>
+          <div><span><i class="seg2"></i>解锁回钱包</span>${dim()}</div>
+          <div><span><i class="seg3"></i>本金回钱包</span>${dim()}</div>
+        </div>
+        <div class="hside">
+          <div><span>激活需付</span><b>—</b><i>${hint || '按实时报价'}</i></div>
+          <div><span>下次解锁</span><b>—</b><i>无锁仓</i></div>
+        </div>
+      </div>`;
+  }
+
+  // 算力 / 锁仓本金（veAiLGNS）双栏卡
+  function powerCard(p) {
+    const pw = p.power || { total: 0n, active: 0n, pending: 0n, decayed: 0n };
+    const v = p.ve || { principal: 0n, remaining: 0n, released: 0n, claimable: 0n, perEpoch: 0n, count: 0, ids: [] };
+    const hasPower = pw.total > 0n;
+    const actPct = hasPower ? Number((pw.active * 10000n) / pw.total) / 100 : 0;
+    const decPct = hasPower ? Math.max(0, 100 - actPct) : 0;
+    const hasVe = v.principal > 0n;
+    const lockEpochs = v.ids.length ? v.ids[0].lockEpochs : 0;
+    const endEpoch = v.lastEpochEnd || 0;
+    const relPct = hasVe ? Math.min(100, Number((v.released * 10000n) / v.principal) / 100) : 0;
+
+    const powerHtml = `<div>
+      <div class="abt"><span>算力</span><b>Power</b></div>
+      <div class="big"><b>${hasPower ? fmt(pw.active, 2) : '—'}</b><em>生效</em></div>
+      <div class="s">${hasPower ? `累计纳入 ${fmt(pw.total, 2)} · 衰减 ${fmt(pw.decayed, 2)}` : '暂无 Power 累积'}</div>
+      <div class="seg"><i class="a" style="width:${actPct}%"></i><i class="c" style="width:${decPct}%"></i></div>
+      <div class="progt"><span>生效 ${actPct.toFixed(1)}%</span><span>衰减 ${decPct.toFixed(1)}%</span></div>
+      <div class="krow"><span>待生效</span><b>${fmt(pw.pending, 2)}</b></div>
+    </div>`;
+
+    const veHtml = `<div>
+      <div class="abt"><span>锁仓本金</span><b>${p.epoch ? `Epoch ${p.epoch}` : 'veAiLGNS'}</b></div>
+      <div class="big"><b class="${v.claimable > 0n ? 'g' : ''}">${hasVe ? fmt(v.claimable, 6) : '—'}</b><em>可领</em></div>
+      <div class="s">${hasVe ? `初始 ${fmt(v.principal, 6)} · 已释放 ${fmt(v.released, 6)}` : '无锁仓仓位'}</div>
+      <div class="prog"><i style="width:${relPct}%"></i></div>
+      <div class="progt"><span>已释放 ${relPct.toFixed(1)}%</span><span>${endEpoch ? `锁至 Epoch ${endEpoch}` : ''}</span></div>
+      <div class="krow"><span>每 Epoch</span><b>+${fmt(v.perEpoch, 6)}</b></div>
+    </div>`;
+
+    return `<section class="card pcard"><div class="dual">${powerHtml}${veHtml}</div></section>`;
+  }
+
   function renderBody() {
     const p = S.pre;
     if (!p) {
       setHtml('flow', '');
       setHtml('assetbar', '');
-      setHtml('kpis', S.fetching ? `
-        ${kpiSkeleton('待领取')}${kpiSkeleton('涡轮待激活')}${kpiSkeleton('需付')}${kpiSkeleton('下次解锁')}
-      ` : `
-        ${kpi('待领取', '—', '', '连接后读取')}
-        ${kpi('涡轮待激活', '—', '', '领取后汇总')}
-        ${kpi('需付', '—', '', '按实时报价')}
-        ${kpi('下次解锁', '—', '', '无锁仓')}
-      `);
+      setHtml('kpis', heroIdle(S.fetching ? '正在读取' : '连接后读取'));
       setHtml('body', `
         <section class="card step">
           <div class="sh"><span class="no">01</span><div><h3>领取排放与空投</h3><p>三笔全部进 Turbine 待激活</p></div></div>
           ${claimRow('个人排放', 'Power 累积 · 不占 NFT 额度')}
           ${claimRow('社区动态排放', '受 Production NFT 的 DAI 额度限制')}
           ${claimRow('LP 空投', '领取后直接进入涡轮待激活')}
+          ${claimRow('veAiLGNS 本金', '已释放的部分领回钱包')}
           <div class="foot"><span>本次进涡轮</span><b>—</b></div>
         </section>
         <section class="card step">
@@ -833,20 +1039,18 @@
     const lockRemain = p.nextUnlock ? Math.max(0, Number(p.nextUnlock) - nowS) : 0;
     const lockPct = p.nextUnlock ? Math.max(3, Math.min(100, Math.round((1 - lockRemain / lockTotal) * 100))) : 0;
 
-    const kpis = `
-      ${kpi('待领取', fmt(p.grossTotal, 6), 'AiLGNS', p.unlockable > 0n ? `另 ${fmt(p.unlockable, 4)} 可解锁` : `${okCount}/3 笔有额度`)}
-      ${kpi('涡轮待激活', fmt(p.h, 6), 'AiLGNS', p.h > 0n ? '可激活' : '暂无')}
-      ${kpi(q.total > 0n ? (p.quoteIsEstimate ? '预计需付' : '需付') : '需付', q.total > 0n ? fmt(q.total, 4) : '—', q.total > 0n ? 'DAI' : '', q.total > 0n ? (enough ? `余额 ${fmt(p.daiBal, 2)} DAI` : `余额 ${fmt(p.daiBal, 2)} DAI · 差 ${fmt(q.total - p.daiBal, 2)}`) : (p.daiBal > 0n ? `余额 ${fmt(p.daiBal, 2)} DAI` : '无需激活'), q.total > 0n ? (enough ? 'ok' : 'bad') : '')}
-      ${kpi('下次解锁', p.lockedCount > 0 ? fmtCountdown(p.nextUnlock) : '—', '', p.lockedCount > 0 ? `${p.lockedCount} 笔锁仓中` : '无锁仓')}
-    `;
+    const veClaimable = (p.ve && p.ve.claimable) || 0n;
 
     const step1 = `<section class="card step">
-      <div class="sh"><span class="no">01</span><div><h3>领取排放与空投</h3><p>三笔全部进 Turbine 待激活</p></div></div>
+      <div class="sh"><span class="no">01</span><div><h3>领取排放与空投</h3><p>三笔进 Turbine，解锁与本金回钱包</p></div></div>
       ${claimRow('个人排放', 'Power 累积 · 不占 NFT 额度', p.staticAmount)}
       ${claimRow('社区动态排放', p.dynamicGross > p.dynamicAmount
         ? `额度 · 本次可进涡轮 ${fmt(p.dynamicAmount, 6)}（NFT 额度不足）`
         : '受 Production NFT 的 DAI 额度限制', p.dynamicGross)}
       ${claimRow('LP 空投', '领取后直接进入涡轮待激活', p.lpAmount)}
+      ${claimRow('veAiLGNS 本金', p.ve && p.ve.count
+        ? `已释放 ${fmt(p.ve.released, 6)} · 领回钱包`
+        : '无锁仓本金', veClaimable)}
       <div class="foot"><span>本次进涡轮</span><b>${fmt(p.total, 6)}<em>AiLGNS</em></b></div>
       ${p.grossTotal > p.total ? `<div class="footnote">额度合计 ${fmt(p.grossTotal, 6)}，其中 ${fmt(p.grossTotal - p.total, 6)} 受 NFT 额度限制，留在金库</div>` : ''}
     </section>`;
@@ -881,17 +1085,18 @@
     </section>` : '';
 
     const notes = p.notes.length ? `<div class="hint warn">${p.notes.map(esc).join('<br>')}</div>` : '';
-    const cur = p.total > 0n ? 1 : p.unlockable > 0n ? 3 : p.h > 0n ? 2 : p.lockCount > 0 ? 3 : 1;
+    const cur = p.total > 0n || veClaimable > 0n || p.unlockable > 0n ? 1 : p.h > 0n ? 2 : p.lockCount > 0 ? 3 : 1;
     const stc = (i) => (i === cur ? 'cur' : '');
+    const pendingCount = okCount + (p.unlockable > 0n ? 1 : 0) + (veClaimable > 0n ? 1 : 0);
     const flow = `<div class="flow">
-      <span class="fstep ${stc(1)}"><span class="fn">01</span><b>领取排放</b><small>${okCount}/3 笔可领</small></span>
+      <span class="fstep ${stc(1)}"><span class="fn">01</span><b>领取排放</b><small>${pendingCount} 项可领</small></span>
       <span class="farrow">→</span>
       <span class="fstep ${stc(2)}"><span class="fn">02</span><b>涡轮激活</b><small>${p.h > 0n ? `${fmt(p.h, 4)} AiLGNS` : '待领取'}</small></span>
       <span class="farrow">→</span>
       <span class="fstep ${stc(3)}"><span class="fn">03</span><b>领取解锁</b><small>${p.unlockable > 0n ? fmt(p.unlockable, 6) : p.lockCount > 0 ? '锁仓中' : '无'}</small></span>
     </div>`;
     setHtml('flow', flow);
-    setHtml('kpis', kpis);
+    setHtml('kpis', heroII(p));
     const asbar = `<div class="abt"><span>AiLGNS 分布</span><b>合计 ${fmt(p.walletAilgns + p.h + p.lockedAmount, 6)}</b></div>
       <div class="abc">
         <div><span>钱包</span><b>${fmt(p.walletAilgns, 6)}</b></div>
@@ -899,7 +1104,7 @@
         <div><span>锁仓</span><b>${fmt(p.lockedAmount, 6)}</b></div>
       </div>`;
     setHtml('assetbar', p.walletAilgns > 0n || p.h > 0n || p.lockedAmount > 0n ? asbar : '');
-    setHtml('body', step1 + step2 + step3 + resultCard + notes);
+    setHtml('body', powerCard(p) + step1 + step2 + step3 + resultCard + notes);
   }
 
   function renderActions() {
@@ -911,21 +1116,35 @@
     const canActivate = !b && p && p.h > 0n && !daiShort;
     const emissionPending = p && p.total > 0n;
     const unlockPending = p && p.unlockable > 0n;
-    const claimPending = emissionPending || unlockPending;
+    const vePending = p && p.ve && p.ve.claimable > 0n;
+    const claimPending = emissionPending || unlockPending || vePending;
     const locked = p && p.lockedCount > 0 && !unlockPending;
 
+    // 主按钮文案按「实际要做什么」组合，避免出现三个按钮
+    const parts = [];
+    if (emissionPending) parts.push('排放');
+    if (unlockPending) parts.push('解锁');
+    if (vePending) parts.push('本金');
     let cta = '一键领取';
-    if (p && !emissionPending && unlockPending) cta = `领取解锁 ${fmt(p.unlockable, 6)}`;
-    else if (p && emissionPending && unlockPending) cta = '一键领取 · 排放 + 解锁';
+    if (parts.length === 1 && !emissionPending) {
+      if (unlockPending) cta = `领取解锁 ${fmt(p.unlockable, 6)}`;
+      else if (vePending) cta = `领取本金 ${fmt(p.ve.claimable, 6)}`;
+    } else if (parts.length) {
+      cta = `一键领取 · ${parts.join(' + ')}`;
+    }
     if (b && S.progress) cta = prog;
 
     let title = '连接钱包开始';
     let sub = '连上后自动预检三笔可领金额';
     if (!p && S.account) { title = '正在读取链上数据'; sub = '稍候，正在拉取三笔可领额度'; }
     if (p) {
-      if (emissionPending && unlockPending) { title = '下一步 · 领取排放与解锁'; sub = '排放三笔 + 到期解锁一起领，免费'; }
-      else if (emissionPending) { title = '下一步 · 领取排放'; sub = '三笔一起领，免费，只付 gas'; }
+      if (emissionPending && (unlockPending || vePending)) {
+        title = '下一步 · 领取排放与解锁';
+        sub = vePending ? '排放 + 到期解锁 + 已释放本金，一起领' : '排放三笔 + 到期解锁一起领，免费';
+      } else if (emissionPending) { title = '下一步 · 领取排放'; sub = '三笔一起领，免费，只付 gas'; }
+      else if (unlockPending && vePending) { title = '下一步 · 领取解锁与本金'; sub = `解锁 ${fmt(p.unlockable, 6)} + 本金 ${fmt(p.ve.claimable, 6)} AiLGNS`; }
       else if (unlockPending) { title = '下一步 · 领取解锁'; sub = `可领 ${fmt(p.unlockable, 6)} AiLGNS`; }
+      else if (vePending) { title = '下一步 · 领取本金'; sub = `已释放 ${fmt(p.ve.claimable, 6)} AiLGNS 领回钱包`; }
       else if (p.h > 0n) { title = '下一步 · 涡轮激活'; sub = daiShort ? 'DAI 不足，先补余额或降低上限' : `需付约 ${fmt(q.total, 2)} DAI · 锁 ${Math.round(Number(p.lockSeconds || 86400) / 3600)}h`; }
       else { title = '暂无可操作额度'; sub = '有 Power 累积或 LP 空投后再回来'; }
     }

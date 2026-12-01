@@ -337,19 +337,61 @@
     box-shadow: 0 0 0 3px rgba(22,163,74,.12);
   }
 
-  .heroStats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-top: 1px solid #e4e8f8; position: relative; z-index: 1; }
-  .heroStats > div { padding: 14px 22px 15px; border-left: 1px solid #e4e8f8; min-width: 0; }
-  .heroStats > div:first-child { border-left: 0; }
-  .heroStats span { display: block; font-size: 9px; letter-spacing: 1.4px; color: #57627a; font-weight: 600; }
-  .heroStats b {
-    display: block; margin-top: 5px; font-size: 21px; font-weight: 750; letter-spacing: -.5px;
-    font-variant-numeric: tabular-nums; color: #0f1a2b;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  /* 顶部汇总：环 + 三笔明细 + 成本栏（II） */
+  .hII { display: grid; grid-template-columns: 168px 1fr; border-top: 1px solid #e4e8f8; position: relative; z-index: 1; }
+  .hII .hring { display: flex; align-items: center; justify-content: center; padding: 14px; }
+  .hII .ring {
+    width: 100px; height: 100px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+    background: conic-gradient(#1930f7 0 0%, #6c1ef1 0% 0%, #c00bea 0% 100%, #eef0fa 100% 100%);
   }
-  .heroStats b em { font-style: normal; font-size: 9.5px; font-weight: 600; color: #57627a; margin-left: 4px; letter-spacing: .2px; }
-  .heroStats i { display: block; font-style: normal; font-size: 10px; color: #57627a; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .heroStats i.ok { color: var(--ok); }
-  .heroStats i.bad { color: var(--err); }
+  .hII .ring .rc {
+    width: 74px; height: 74px; border-radius: 50%; background: #fff;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+  }
+  .hII .ring .rc b { font-size: 11.5px; font-weight: 780; color: #0f1a2b; font-variant-numeric: tabular-nums; letter-spacing: -.3px; }
+  .hII .ring .rc u { text-decoration: none; font-size: 8px; color: #8a93a6; margin-top: 1px; }
+  .hII .hmain { display: grid; grid-template-columns: 1.15fr 1fr; border-left: 1px solid #e4e8f8; }
+  .hII .hcol { display: flex; flex-direction: column; justify-content: center; }
+  .hII .hcol > div { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 20px; }
+  .hII .hcol > div + div { border-top: 1px solid #f1f3fb; }
+  .hII .hcol span { font-size: 10.5px; color: #57627a; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
+  .hII .hcol span i { display: inline-block; width: 6px; height: 6px; border-radius: 2px; flex: none; }
+  .hII .hcol b { font-size: 15px; font-weight: 750; color: #0f1a2b; font-variant-numeric: tabular-nums; }
+  .hII .hcol b.zero { color: #9aa3b5; font-weight: 600; }
+  .hII .hside { border-left: 1px solid #e4e8f8; display: flex; flex-direction: column; justify-content: center; background: rgba(255,255,255,.5); }
+  .hII .hside > div { padding: 10px 20px; min-width: 0; }
+  .hII .hside > div + div { border-top: 1px solid #e4e8f8; }
+  .hII .hside span { display: block; font-size: 8.5px; letter-spacing: .8px; color: #8a93a6; white-space: nowrap; }
+  .hII .hside b { display: block; margin-top: 2px; font-size: 17px; font-weight: 760; color: #0f1a2b; font-variant-numeric: tabular-nums; letter-spacing: -.4px; }
+  .hII .hside b em { font-style: normal; font-size: 9px; font-weight: 600; color: #8a93a6; margin-left: 4px; letter-spacing: .2px; }
+  .hII .hside i { display: block; font-style: normal; font-size: 9.5px; color: #8a93a6; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .hII .hside i.ok { color: var(--ok); }
+  .hII .hside i.bad { color: var(--err); }
+  .hII .hside .cd2 { font-variant-numeric: tabular-nums; }
+  .hII .seg1 { background: #1930f7; } .hII .seg2 { background: #6c1ef1; } .hII .seg3 { background: #c00bea; }
+
+  /* 算力 / 锁仓本金 双栏卡 */
+  .pcard .dual { display: grid; grid-template-columns: 1fr 1fr; }
+  .pcard .dual > div { padding: 13px 20px 14px; min-width: 0; }
+  .pcard .dual > div + div { border-left: 1px solid #eef0f8; }
+  .pcard .abt { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .pcard .abt > span { font-size: 12px; font-weight: 700; color: #0f1a2b; }
+  .pcard .abt > b { font-size: 9px; font-weight: 700; letter-spacing: 1px; color: #98a1b2; text-transform: uppercase; }
+  .pcard .big { display: flex; align-items: baseline; gap: 4px; margin-top: 6px; }
+  .pcard .big > b { font-size: 20px; font-weight: 780; letter-spacing: -.5px; color: #0f1a2b; font-variant-numeric: tabular-nums; }
+  .pcard .big > b.g { color: var(--ok); }
+  .pcard .big > em { font-style: normal; font-size: 9px; font-weight: 600; color: #8a93a6; }
+  .pcard .s { font-size: 10px; color: #8a93a6; }
+  .pcard .seg { display: flex; height: 7px; border-radius: 999px; overflow: hidden; background: #eef0fa; margin-top: 8px; }
+  .pcard .seg i { display: block; height: 100%; }
+  .pcard .seg i.a { background: #1930f7; }
+  .pcard .seg i.c { background: #cbd0e0; }
+  .pcard .prog { height: 7px; border-radius: 999px; overflow: hidden; background: #eef0fa; margin-top: 8px; }
+  .pcard .prog i { display: block; height: 100%; border-radius: 999px; background: var(--grad); }
+  .pcard .progt { display: flex; justify-content: space-between; gap: 8px; margin-top: 5px; font-size: 9px; color: #8a93a6; }
+  .pcard .krow { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-top: 7px; }
+  .pcard .krow > span { font-size: 9.5px; color: #8a93a6; }
+  .pcard .krow > b { font-size: 11.5px; font-weight: 700; color: #57627a; font-variant-numeric: tabular-nums; }
 
   .heroFoot {
     position: relative; z-index: 1; padding: 8px 22px 9px;
@@ -378,11 +420,19 @@
     .hero h1 { font-size: 22px; margin-top: 6px; letter-spacing: -.4px; }
     .hero .sub { font-size: 10px; margin-top: 4px; }
     .hero .wallet { padding: 7px 12px; font-size: 11px; }
-    .heroStats { grid-template-columns: 1fr 1fr; }
-    .heroStats > div { padding: 10px 16px 11px; border-top: 1px solid #e4e8f8; }
-    .heroStats > div:nth-child(1), .heroStats > div:nth-child(2) { border-top: 0; }
-    .heroStats > div:nth-child(3) { border-left: 0; }
-    .heroStats b { font-size: 19px; }
+    .hII { grid-template-columns: 1fr; }
+    .hII .hring { padding: 14px 14px 6px; }
+    .hII .ring { width: 108px; height: 108px; }
+    .hII .ring .rc { width: 80px; height: 80px; }
+    .hII .ring .rc b { font-size: 12.5px; }
+    .hII .hmain { grid-template-columns: 1fr; border-left: 0; }
+    .hII .hcol > div { padding: 8px 15px; }
+    .hII .hside { border-left: 0; border-top: 1px solid #e4e8f8; }
+    .hII .hside > div { padding: 9px 15px; }
+    .hII .hside b { font-size: 16px; }
+    .pcard .dual { grid-template-columns: 1fr; }
+    .pcard .dual > div { padding: 12px 15px; }
+    .pcard .dual > div + div { border-left: 0; border-top: 1px solid #eef0f8; }
     .heroFoot { padding: 7px 15px 8px; }
     .flow { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; padding: 9px 10px; }
     .farrow { display: none; }
@@ -428,7 +478,7 @@
       <div class="sp"></div>
       <button class="wallet" id="btnConnect">连接钱包</button>
     </div>
-    <div class="heroStats" id="kpis"></div>
+    <div class="hII" id="kpis"></div>
     <div class="heroFoot"><div class="status" id="status"></div></div>
   </section>
 
@@ -500,7 +550,7 @@
 
   <footer>
     只调用浏览器钱包，不保存私钥 · 链 <a href="https://anubisscan.io" target="_blank" rel="noreferrer">Anubis 6714</a> ·
-    数据 <a href="https://awakehelix.io" target="_blank" rel="noreferrer">awakehelix.io</a> · v0.6.2
+    数据 <a href="https://awakehelix.io" target="_blank" rel="noreferrer">awakehelix.io</a> · v0.7.0
   </footer>
 </div>
 
