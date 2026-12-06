@@ -116,7 +116,7 @@
   const cfg = loadCfg();
   function saveCfg() { try { localStorage.setItem(KEY_CFG, JSON.stringify(cfg)); } catch {} }
 
-  const VERSION = '0.8.4';
+  const VERSION = '0.8.5';
 
   // 上次快照：冷启动时先把上一次的数字灰字显示出来，不再白屏等链上
   const SNAP_KEYS = ['staticAmount', 'dynamicAmount', 'dynamicGross', 'lpAmount', 'total', 'grossTotal',
@@ -824,7 +824,9 @@
 
   async function prepareActivate(account) {
     await ensureChain();
-    const prov = getWalletProvider();
+    // 读操作一律走公共节点：钱包自定义 RPC 的 eth_call 会偶发返回
+    // "missing revert data"，导致「准备激活失败」但其实链上一切正常。
+    const prov = getRpcProvider();
     // 防御：确认 Turbine 地址在当前链上真的有合约（防切错链后把 approve 发到同名地址）
     let code = null;
     try { code = await prov.getCode(ADDR.TURBINE); } catch (_) { /* 个别 RPC 不支持，跳过该检查 */ }
