@@ -116,7 +116,7 @@
   const cfg = loadCfg();
   function saveCfg() { try { localStorage.setItem(KEY_CFG, JSON.stringify(cfg)); } catch {} }
 
-  const VERSION = '0.8.0';
+  const VERSION = '0.8.3';
 
   // 上次快照：冷启动时先把上一次的数字灰字显示出来，不再白屏等链上
   const SNAP_KEYS = ['staticAmount', 'dynamicAmount', 'dynamicGross', 'lpAmount', 'total', 'grossTotal',
@@ -316,6 +316,52 @@
   }
   async function getSigner() {
     return getWalletProvider().getSigner(S.account);
+  }
+  // 写交易统一走这里：所有参数（gasLimit/gasPrice/nonce/chainId）都从公共节点取齐，
+  // 直接用钱包的 eth_sendTransaction 发出，不经过 ethers 的 populateTransaction。
+  // 根因：ethers 的 JsonRpcSigner 发交易前会向钱包自定义 RPC 依次要
+  // eth_estimateGas / eth_gasPrice / eth_getTransactionCount / eth_blockNumber，
+  // 任一请求返回异常就报 "could not coalesce error" / "missing revert data"，
+  // 交易根本没发出。公共节点对同样的调用全部正常（实测两个节点都成功）。
+  async function sendTx(signerContract, rpcContract, method, args, account, opts = {}) {
+    const RP = getRpcProvider();
+    const to = rpcContract.target;
+    const data = rpcContract.interface.encodeFunctionData(method, args);
+    const [est, fee, nonce] = await Promise.all([
+      rpcContract[method].estimateGas(...args, { from: account, ...opts }).catch(() => null),
+      RP.getFeeData().catch(() => null),
+      RP.getTransactionCount(account, 'pending').catch(() => null),
+    ]);
+    if (nonce == null) throw new Error('无法从公共节点获取 nonce，请稍后重试');
+    const gasLimit = est != null ? (BigInt(est) * 13n) / 10n : 600000n;
+    let gasPrice = fee?.gasPrice;
+    if (gasPrice == null && fee?.maxFeePerGas != null) gasPrice = fee.maxFeePerGas;
+    if (gasPrice == null) {
+      gasPrice = await RP.send('eth_gasPrice', []).then((v) => BigInt(v)).catch(() => ethers.parseUnits('12', 'gwei'));
+    }
+    const tx = {
+      from: account,
+      to,
+      data,
+      gas: ethers.toBeHex(gasLimit),
+      gasPrice: ethers.toBeHex(BigInt(gasPrice)),
+      nonce: ethers.toBeHex(nonce),
+      chainId: ethers.toBeHex(CHAIN_ID),
+    };
+    const hash = await eth().request({ method: 'eth_sendTransaction', params: [tx] });
+    return {
+      hash,
+      async wait() {
+        for (let i = 0; i < 90; i++) {
+          try {
+            const r = await RP.getTransactionReceipt(hash);
+            if (r) return r;
+          } catch (_) {}
+          await new Promise((res) => setTimeout(res, 1000));
+        }
+        throw new Error('交易确认超时，可到区块浏览器查 ' + String(hash).slice(0, 12) + '…');
+      },
+    };
   }
 
   /* ------------------------------------------------------------------ */
@@ -660,17 +706,19 @@
       render();
 
       const steps = [];
-      if (pre.staticAmount > 0n) steps.push({ name: '个人排放', amount: pre.staticAmount, call: (c) => c.vault.claimStatic(pre.staticAmount) });
+      if (pre.staticAmount > 0n) steps.push({ name: '个人排放', amount: pre.staticAmount,
+        call: (c, rc, a) => sendTx(c.vault, rc.vault, 'claimStatic', [pre.staticAmount], a) });
       if (pre.dynamicAmount > 0n) {
         steps.push({
           name: '社区动态排放',
           amount: pre.dynamicAmount,
-          call: (c) => pre.useRoot
-            ? c.vault.claimDynamicWithRoot(pre.proof.cumulative, pre.proof.proof, pre.dynamicAmount)
-            : c.vault.claimDynamic(pre.dynamicAmount),
+          call: (c, rc, a) => pre.useRoot
+            ? sendTx(c.vault, rc.vault, 'claimDynamicWithRoot', [pre.proof.cumulative, pre.proof.proof, pre.dynamicAmount], a)
+            : sendTx(c.vault, rc.vault, 'claimDynamic', [pre.dynamicAmount], a),
         });
       }
-      if (pre.lpAmount > 0n) steps.push({ name: 'LP 空投', amount: pre.lpAmount, call: (c) => c.lp.claim() });
+      if (pre.lpAmount > 0n) steps.push({ name: 'LP 空投', amount: pre.lpAmount,
+        call: (c, rc, a) => sendTx(c.lp, rc.lp, 'claim', [], a) });
       if (pre.unlockable > 0n) steps.push({ name: '解锁锁仓', amount: pre.unlockable, kind: 'unlock' });
       if (pre.ve && pre.ve.claimable > 0n) steps.push({ name: 'veAiLGNS 本金', amount: pre.ve.claimable, kind: 've' });
 
@@ -684,6 +732,7 @@
       log(`共 ${steps.length} 项待领取，进涡轮 ${fmt(pre.total, 6)} AiLGNS`);
       const signer = await getSigner();
       const C = contracts(signer);
+      const RC = contracts(getRpcProvider());
       let failed = null;
       let fails = 0;
       const rows = steps.map((s) => ({ name: s.name, amount: s.amount, status: 'wait' }));
@@ -703,7 +752,7 @@
             if (!r.count) { rows[i].status = 'skip'; log('本金：链上已无可领（可能刚被领过）', 'warn'); }
             else { rows[i].status = 'ok'; rows[i].amount = r.amount; log(`${s.name} ✓ ${fmt(r.amount, 6)} AiLGNS`, 'ok'); }
           } else {
-            const tx = await s.call(C);
+            const tx = await s.call(C, RC, account);
             log(`已发送 ${tx.hash.slice(0, 12)}… 等待确认`);
             await tx.wait();
             rows[i].status = 'ok';
@@ -783,15 +832,18 @@
 
     if (plan.needApprove) {
       log(`授权 DAI ${fmt(plan.maxDaiIn, 4)} 给 Turbine（含滑点上限）…`);
-      const txa = await new ethers.Contract(ADDR.DAI, ABI.erc20, signer).approve(ADDR.TURBINE, plan.maxDaiIn);
+      const daiW = new ethers.Contract(ADDR.DAI, ABI.erc20, signer);
+      const daiR = new ethers.Contract(ADDR.DAI, ABI.erc20, getRpcProvider());
+      const txa = await sendTx(daiW, daiR, 'approve', [ADDR.TURBINE, plan.maxDaiIn], account);
       await txa.wait();
       log('授权 ✓', 'ok');
     }
 
     const turbine = new ethers.Contract(ADDR.TURBINE, ABI.turbine, signer);
+    const turbineR = new ethers.Contract(ADDR.TURBINE, ABI.turbine, getRpcProvider());
     log(`激活 ${fmt(plan.amount, 6)} AiLGNS，最多付 ${fmt(plan.maxDaiIn, 4)} DAI …`);
     const deadline = Math.floor(Date.now() / 1000) + Number(cfg.deadlineSec || 300);
-    const tx = await turbine.activate(plan.amount, plan.maxDaiIn, deadline);
+    const tx = await sendTx(turbine, turbineR, 'activate', [plan.amount, plan.maxDaiIn, deadline], account);
     const rc = await tx.wait();
     log('激活 ✓', 'ok');
 
@@ -869,10 +921,12 @@
 
   // 领取所有已到期的涡轮锁定；返回 {count, amount}
   async function claimUnlockedAll(C, account) {
-    const ids = Array.from(await C.turbine.locksOf(account)).map((x) => BigInt(x)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const RC = contracts(getRpcProvider());
+    const ids = Array.from(await RC.turbine.locksOf(account)).map((x) => BigInt(x)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     if (!ids.length) return { count: 0, amount: 0n };
     const now = Math.floor(Date.now() / 1000);
-    const lks = await Promise.all(ids.map((id) => C.turbine.lockOf(id).catch(() => null)));
+    // 读操作全部走公共节点：钱包自定义 RPC 不稳定，曾导致 "missing revert data" 假失败
+    const lks = await Promise.all(ids.map((id) => RC.turbine.lockOf(id).catch(() => null)));
     let ready = ids.filter((id, i) => {
       const lk = lks[i];
       return lk && !lk[3] && Number(lk[2]) <= now;
@@ -886,12 +940,12 @@
 
     // 先整批预演，失败再逐笔核对，避免一个 id 拖垮整笔交易
     try {
-      await C.turbine.claimUnlocked.staticCall(ready, { from: account });
+      await RC.turbine.claimUnlocked.staticCall(ready, { from: account });
     } catch (e) {
       log(`解锁预演失败：${shortErr(e)}，改为逐笔核对`, 'err');
       const ok = [];
       for (const id of ready) {
-        try { await C.turbine.claimUnlocked.staticCall([id], { from: account }); ok.push(id); }
+        try { await RC.turbine.claimUnlocked.staticCall([id], { from: account }); ok.push(id); }
         catch (err) { log(`lock #${id} 不可领：${shortErr(err)}`, 'err'); }
       }
       ready = ok;
@@ -903,13 +957,30 @@
     let amount = 0n;
     for (let i = 0; i < ready.length; i += BATCH) {
       const chunk = ready.slice(i, i + BATCH);
-      const tx = await C.turbine.claimUnlocked(chunk);
-      log(`解锁已发送 ${String(tx.hash).slice(0, 12)}…`);
-      await tx.wait();
-      sent += chunk.length;
-      for (const id of chunk) amount += amountOf(id);
-      log(`解锁 ${chunk.length} 笔 ✓`, 'ok');
+      try {
+        const tx = await sendTx(C.turbine, RC.turbine, 'claimUnlocked', [chunk], account);
+        log(`解锁已发送 ${String(tx.hash).slice(0, 12)}…`);
+        await tx.wait();
+        sent += chunk.length;
+        for (const id of chunk) amount += amountOf(id);
+        log(`解锁 ${chunk.length} 笔 ✓`, 'ok');
+      } catch (e) {
+        // 批量估算/发送失败（常见 "missing revert data"）：逐笔再试，保住能领的那些
+        log(`批量解锁失败：${shortErr(e)}，改逐笔尝试`, 'warn');
+        for (const id of chunk) {
+          try {
+            const tx = await sendTx(C.turbine, RC.turbine, 'claimUnlocked', [[id]], account);
+            await tx.wait();
+            sent += 1;
+            amount += amountOf(id);
+            log(`lock #${id} ✓`, 'ok');
+          } catch (err) {
+            log(`lock #${id} ✗ ${shortErr(err)}`, 'err');
+          }
+        }
+      }
     }
+    if (!sent && ready.length) log('解锁全部失败：可能是节点估算失败或这些 lock 已被领取', 'warn');
     return { count: sent, amount };
   }
 
@@ -918,11 +989,13 @@
    * 逐个仓位预演（带 from，否则会被当成零地址调用而必然失败），只对可领的发交易。
    */
   async function claimVeUnlockedAll(C, account) {
-    const ids = Array.from(await C.ve.positionsOf(account)).map((x) => BigInt(x));
+    const RC = contracts(getRpcProvider());
+    const ids = Array.from(await RC.ve.positionsOf(account)).map((x) => BigInt(x));
     if (!ids.length) return { count: 0, amount: 0n };
+    // 读操作全部走公共节点，避免钱包 RPC 的 "missing revert data" 假失败
     const info = await Promise.all(ids.map((id) => Promise.all([
-      C.ve.positions(id).catch(() => null),
-      C.ve.claimableOf(id).catch(() => 0n),
+      RC.ve.positions(id).catch(() => null),
+      RC.ve.claimableOf(id).catch(() => 0n),
     ])));
     const ready = [];
     ids.forEach((id, i) => {
@@ -938,12 +1011,12 @@
     let amount = 0n;
     for (const r of ready) {
       try {
-        await C.ve.claimUnlocked.staticCall(r.id, { from: account });
+        await RC.ve.claimUnlocked.staticCall(r.id, { from: account });
       } catch (e) {
         log(`ve #${r.id} 不可领：${shortErr(e)}`, 'warn');
         continue;
       }
-      const tx = await C.ve.claimUnlocked(r.id);
+      const tx = await sendTx(C.ve, RC.ve, 'claimUnlocked', [r.id], account);
       log(`已发送 ${String(tx.hash).slice(0, 12)}… 等待确认`);
       await tx.wait();
       sent += 1;
@@ -960,7 +1033,9 @@
       if (!S.account) S.account = account.toLowerCase();
       await ensureChain();
       const signer = await getSigner();
-      const tx = await new ethers.Contract(ADDR.DAI, ABI.erc20, signer).approve(ADDR.TURBINE, 0n);
+      const daiW = new ethers.Contract(ADDR.DAI, ABI.erc20, signer);
+      const daiR = new ethers.Contract(ADDR.DAI, ABI.erc20, getRpcProvider());
+      const tx = await sendTx(daiW, daiR, 'approve', [ADDR.TURBINE, 0n], account);
       await tx.wait();
       log('已撤销 DAI → Turbine 授权', 'ok');
       S.pre = await preflight(S.account);
