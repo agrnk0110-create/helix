@@ -116,7 +116,7 @@
   const cfg = loadCfg();
   function saveCfg() { try { localStorage.setItem(KEY_CFG, JSON.stringify(cfg)); } catch {} }
 
-  const VERSION = '0.8.3';
+  const VERSION = '0.8.4';
 
   // 上次快照：冷启动时先把上一次的数字灰字显示出来，不再白屏等链上
   const SNAP_KEYS = ['staticAmount', 'dynamicAmount', 'dynamicGross', 'lpAmount', 'total', 'grossTotal',
@@ -183,6 +183,8 @@
     attempt: null, dayCache: { day: null, at: 0 },
     proofCache: null, inflight: null, fetching: false, lockCheckAt: 0, claimRows: null,
   };
+  // 本次会话自管的 nonce 提示：一键领取连发多笔时，防止公共节点 pending 滞后导致 nonce 撞车
+  const nonceHint = {};
 
   /* ------------------------------------------------------------------ */
   /* Provider                                                          */
@@ -327,18 +329,26 @@
     const RP = getRpcProvider();
     const to = rpcContract.target;
     const data = rpcContract.interface.encodeFunctionData(method, args);
-    const [est, fee, nonce] = await Promise.all([
+    const [est, fee, rpcNonce] = await Promise.all([
       rpcContract[method].estimateGas(...args, { from: account, ...opts }).catch(() => null),
       RP.getFeeData().catch(() => null),
       RP.getTransactionCount(account, 'pending').catch(() => null),
     ]);
-    if (nonce == null) throw new Error('无法从公共节点获取 nonce，请稍后重试');
     const gasLimit = est != null ? (BigInt(est) * 13n) / 10n : 600000n;
     let gasPrice = fee?.gasPrice;
     if (gasPrice == null && fee?.maxFeePerGas != null) gasPrice = fee.maxFeePerGas;
     if (gasPrice == null) {
       gasPrice = await RP.send('eth_gasPrice', []).then((v) => BigInt(v)).catch(() => ethers.parseUnits('12', 'gwei'));
     }
+    // nonce 自管：一键领取会连发多笔，公共节点的 pending 计数常常滞后，
+    // 若每笔都重新问一次，第二笔可能复用第一笔的 nonce 导致互相覆盖。
+    const acct = String(account).toLowerCase();
+    const base = rpcNonce == null ? null : Number(rpcNonce);
+    let nonce = base;
+    const hint = nonceHint[acct];
+    if (hint != null && (nonce == null || hint > nonce)) nonce = hint;
+    if (nonce == null) throw new Error('无法从公共节点获取 nonce，请稍后重试');
+
     const tx = {
       from: account,
       to,
@@ -348,7 +358,29 @@
       nonce: ethers.toBeHex(nonce),
       chainId: ethers.toBeHex(CHAIN_ID),
     };
-    const hash = await eth().request({ method: 'eth_sendTransaction', params: [tx] });
+    let hash;
+    try {
+      hash = await eth().request({ method: 'eth_sendTransaction', params: [tx] });
+    } catch (e) {
+      const m = String((e && (e.message || e.shortMessage)) || e);
+      // nonce 被占/太低：丢掉自管值，按链上最新重试一次
+      if (/nonce/i.test(m) && hint != null) {
+        nonceHint[acct] = null;
+        const fresh = await RP.getTransactionCount(account, 'pending').catch(() => null);
+        if (fresh == null) throw e;
+        tx.nonce = ethers.toBeHex(Number(fresh));
+        hash = await eth().request({ method: 'eth_sendTransaction', params: [tx] });
+        nonceHint[acct] = Number(fresh) + 1;
+        return wrapTx(hash, RP);
+      }
+      nonceHint[acct] = null;
+      throw e;
+    }
+    nonceHint[acct] = nonce + 1;
+    return wrapTx(hash, RP);
+  }
+
+  function wrapTx(hash, RP) {
     return {
       hash,
       async wait() {
