@@ -116,7 +116,7 @@
   const cfg = loadCfg();
   function saveCfg() { try { localStorage.setItem(KEY_CFG, JSON.stringify(cfg)); } catch {} }
 
-  const VERSION = '0.8.5';
+  const VERSION = '0.8.6';
 
   // 上次快照：冷启动时先把上一次的数字灰字显示出来，不再白屏等链上
   const SNAP_KEYS = ['staticAmount', 'dynamicAmount', 'dynamicGross', 'lpAmount', 'total', 'grossTotal',
@@ -1729,6 +1729,8 @@
     bindSettings();
     render();
     renderLog();
+    // 版本号实时显示：改代码时忘了同步 index.html 的硬编码版本，用户无法判断加载的是哪一版
+    try { const vt = el('verTag'); if (vt) vt.textContent = 'v' + VERSION; } catch (_) {}
 
     // 页面一打开就并行预热：当天 day + 公共 RPC 连接，和钱包授权同时进行
     prefetchDay();
