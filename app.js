@@ -116,7 +116,7 @@
   const cfg = loadCfg();
   function saveCfg() { try { localStorage.setItem(KEY_CFG, JSON.stringify(cfg)); } catch {} }
 
-  const VERSION = '0.8.6';
+  const VERSION = '0.9.0';
 
   // 上次快照：冷启动时先把上一次的数字灰字显示出来，不再白屏等链上
   const SNAP_KEYS = ['staticAmount', 'dynamicAmount', 'dynamicGross', 'lpAmount', 'total', 'grossTotal',
@@ -181,7 +181,7 @@
     account: null, pre: null, busy: false, progress: null,
     lastRun: (() => { try { return JSON.parse(localStorage.getItem(KEY_RUN) || 'null'); } catch { return null; } })(),
     attempt: null, dayCache: { day: null, at: 0 },
-    proofCache: null, inflight: null, fetching: false, lockCheckAt: 0, claimRows: null,
+    proofCache: null, inflight: null, fetching: false, lockCheckAt: 0, claimRows: null, _bodyHTML: null,
   };
   // 本次会话自管的 nonce 提示：一键领取连发多笔时，防止公共节点 pending 滞后导致 nonce 撞车
   const nonceHint = {};
@@ -510,7 +510,8 @@
         break;
       } catch (_) { /* 该接口偶尔 502，重试一次 */ }
     }
-    S.proofCache = { account, at: Date.now(), value };
+    // 拿不到时只缓存 10 秒：否则会把「空」锁 60 秒，动态排放一行一直显示「—」
+    S.proofCache = { account, at: value ? Date.now() : Date.now() - 50_000, value };
     return value;
   }
 
@@ -523,12 +524,21 @@
     const c = S.proofCache;
     return c && c.account === account && Date.now() - c.at < 60_000 ? c.value : null;
   }
+  // 等待 proof（最多等 ms 毫秒）。社区动态排放的钱全在 proof 里：
+  // usableCreditsOf 为 0 时必须靠它才能算出可领金额，不能只靠后台补。
+  async function awaitProof(account, ms) {
+    const hit = cachedProof(account);
+    if (hit) return hit;
+    const p = fetchProof(account).catch(() => null);
+    return Promise.race([p, new Promise((r) => setTimeout(() => r(null), ms))]);
+  }
+  // 后台补到 proof 时，若本次刷新还在跑，就把重渲染排到它结束后，避免被 inflight 去重吞掉
   function refreshProofInBackground(account) {
-    const before = cachedProof(account);
     fetchProof(account).then((v) => {
-      if (!v || before === v) return;
-      // proof 变了（拿到了新的未入账根）：重跑一次预检，只为了修正动态排放那一行
-      if (S.account === account && !S.busy) refresh().catch(() => {});
+      if (!v) return;
+      if (S.account !== account || S.busy) return;
+      const run = () => { if (S.account === account && !S.busy) refresh().catch(() => {}); };
+      if (S.inflight) S.inflight.finally(run).catch(() => {}); else run();
     }).catch(() => {});
   }
 
@@ -553,9 +563,9 @@
     } catch (_) { out.chainOk = false; }
     out.day = currentDay();
 
-    // proof 走缓存：有值才用，没有就后台补（该接口实测 0.8–5s，绝不挡首屏）
-    const proof = cachedProof(account);
-    if (!proof) refreshProofInBackground(account);
+    // proof 与链上读取并行：社区动态排放的钱全在 proof 里（usableCreditsOf 常为 0），
+    // 早前只「后台补」，导致首屏和手动刷新时这一行永远是「—」。现在并行发起 + 限时等待。
+    const proofPromise = awaitProof(account, 3500);
 
     await withRead(async (prov) => {
       const { vault, turbine, lp, dai, ailgns, power, clock, ve } = contracts(prov);
@@ -601,6 +611,11 @@
       }
       jobs.push((async () => {
         out.dynamicGross = usable;
+        const proof = await proofPromise;
+        if (!proof) {
+          out.notes.push('社区动态排放：proof 接口没返回，本次可能显示为 0（可点刷新重试）');
+          refreshProofInBackground(account);
+        }
         const onchainRoot = rootInfo ? String(rootInfo[1]) : '';
         const rootDelta = proof && onchainRoot && proof.root.toLowerCase() === onchainRoot.toLowerCase() && proof.cumulative > credited
           ? proof.cumulative - credited : 0n;
@@ -1556,6 +1571,19 @@
     renderBar();
     renderBody();
     renderActions();
+    // 内容入场动画：只在内容真的变了才重放，避免每 60 秒自动刷新也跟着闪一下
+    try {
+      const b = el('body');
+      if (b) {
+        const html = b.innerHTML;
+        if (html !== S._bodyHTML) {
+          S._bodyHTML = html;
+          b.classList.remove('enter');
+          void b.offsetWidth; // 强制回流，动画才会重放
+          b.classList.add('enter');
+        }
+      }
+    } catch (_) {}
   }
 
   async function refresh(withConnect) {
@@ -1720,6 +1748,21 @@
   /* 启动                                                               */
   /* ------------------------------------------------------------------ */
 
+  // 页头吸顶：与参考站一致（sticky + 底部分隔线），滚动时只加一层淡阴影
+  function bindStickyHeader() {
+    const hdr = el('hdr');
+    if (!hdr) return;
+    let raf = 0;
+    const apply = () => {
+      raf = 0;
+      const stuck = (window.scrollY || window.pageYOffset || 0) > 2;
+      if (stuck !== hdr.classList.contains('stuck')) hdr.classList.toggle('stuck', stuck);
+    };
+    const onScroll = () => { if (!raf) raf = requestAnimationFrame(apply); };
+    apply();
+    window.addEventListener('scroll', onScroll, { passive: true });
+  }
+
   function boot() {
     if (typeof ethers === 'undefined') {
       banner('ethers.js 未加载：请确认 ethers.umd.min.js 与 index.html 在同一目录。');
@@ -1763,6 +1806,8 @@
         log(`自动连接失败：${shortErr(e)}`, 'err');
       });
     }
+
+    bindStickyHeader();
 
     setInterval(tickCountdown, 1_000);
     setInterval(() => { tickAuto().catch(() => {}); }, 30_000);

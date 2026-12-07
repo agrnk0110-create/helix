@@ -9,7 +9,7 @@
 <meta name="theme-color" content="#f2f4ff">
 <link rel="preconnect" href="https://rpc2.anubispace.org" crossorigin>
 <link rel="dns-prefetch" href="https://rpc2.anubispace.org">
-<title>Awake Helix · 统一涡轮</title>
+<title>HELIX 奖励领取和涡轮</title>
 <style>
   :root {
     --bg: #f2f4ff;
@@ -42,10 +42,10 @@
     color: var(--txt);
     font: 14px/1.6 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
     min-height: 100vh;
-    padding: 22px 18px 44px;
+    padding: 0 0 44px;
     -webkit-font-smoothing: antialiased;
   }
-  .wrap { max-width: 1120px; margin: 0 auto; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 18px 18px 0; }
   .mono, .v { font-variant-numeric: tabular-nums; font-feature-settings: "tnum"; }
   .sp { flex: 1; }
 
@@ -255,15 +255,13 @@
 
   /* 手机 */
   @media (max-width: 940px) {
-    body { padding: 12px 10px calc(200px + env(safe-area-inset-bottom)); }
-    .heroTop { padding: 19px 17px 15px; gap: 12px; }
-    .mast { padding-left: 13px; }
-    .mast::before { width: 2px; }
-    .eyebrow { font-size: 8px; letter-spacing: 1.9px; gap: 7px; }
-    .eyebrow i { width: 14px; }
-    .hero h1 { font-size: 22px; margin-top: 6px; letter-spacing: -.4px; }
-    .hero .sub { font-size: 10px; margin-top: 4px; }
-    .hero .wallet { padding: 7px 12px; font-size: 11px; }
+    body { padding: 0 0 calc(200px + env(safe-area-inset-bottom)); }
+    .wrap { padding: 10px 10px 0; }
+    .topbar { padding: 12px 16px; gap: 10px; }
+    .topbar .mark { width: 34px; height: 34px; border-radius: 10px; font-size: 17px; }
+    .topbar h1 { font-size: 15px; }
+    .topbar .brand p { font-size: 10px; }
+    .topbar .wallet { padding: 7px 11px; font-size: 11px; }
     .heroStats { grid-template-columns: 1fr 1fr; }
     .asbar .abc { grid-template-columns: repeat(3, minmax(0, 1fr)); justify-content: stretch; column-gap: 0; }
     .asbar .abc > div { padding-left: 12px; border-left: 1px solid #eef0fa; }
@@ -294,6 +292,9 @@
     .side > .card:nth-child(2) { order: 1; }
     .side > .card:nth-child(4) { order: 3; }
   }
+  @media (max-width: 560px) {
+    .topbar .network { display: none; }
+  }
   @media (max-width: 380px) {
     .stats { grid-template-columns: 1fr; }
     .stats > div { border-left: 0 !important; border-top: 1px solid #eef0fa; }
@@ -301,6 +302,58 @@
   }
 
   /* 顶部 hero：象牙紫 + 品牌发丝线（无图标，报头式） */
+  /* ── 顶部页头：复刻参考站 topbar（白底、通栏、吸顶） ── */
+  :root {
+    --brand1: #4F46E5;
+    --brand2: #9333EA;
+    --brand-soft2: #F5F3FF;
+    --hdr-line: #E8E2F6;
+    --hdr-muted: #7C7396;
+  }
+  .topbar {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 14px 28px; background: #fff;
+    border-bottom: 1px solid var(--hdr-line);
+    position: sticky; top: 0; z-index: 80;
+    transition: box-shadow .18s ease;
+  }
+  .topbar.stuck { box-shadow: 0 6px 20px rgba(76, 29, 149, .09); }
+  .topbar .brand { display: flex; gap: 12px; align-items: center; min-width: 0; flex: 1 1 auto; overflow: hidden; }
+  .topbar .brand > div { min-width: 0; }
+  .topbar .mark {
+    width: 38px; height: 38px; flex: none; display: grid; place-items: center;
+    border-radius: 11px; font-weight: 800; font-size: 19px; color: #fff;
+    background: linear-gradient(135deg, var(--brand1), var(--brand2));
+    box-shadow: 0 4px 12px rgba(147, 51, 234, .25);
+  }
+  .topbar h1 {
+    margin: 0; font-size: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; letter-spacing: .01em; font-weight: 800;
+    background: linear-gradient(90deg, var(--brand1), var(--brand2));
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+    -webkit-text-fill-color: transparent;
+  }
+  .topbar .brand p { margin: 1px 0 0; color: var(--hdr-muted); font-size: 11px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .topbar .network {
+    border: 1px solid var(--hdr-line); background: var(--brand-soft2); color: var(--brand2);
+    border-radius: 999px; padding: 5px 14px; font-size: 11px; letter-spacing: .12em; font-weight: 700;
+    white-space: nowrap;
+  }
+  .topbar .hright { display: flex; align-items: center; gap: 10px; flex: none; }
+  .topbar .wallet {
+    padding: 8px 15px; border-radius: 999px; font-size: 12px; font-weight: 700;
+    color: var(--brand2); background: #fff; border: 1px solid #C4B5FD;
+    transition: background .16s ease, box-shadow .16s ease, transform .12s ease;
+  }
+  .topbar .wallet:hover { background: var(--brand-soft2); box-shadow: 0 2px 10px rgba(147, 51, 234, .12); }
+  .topbar .wallet:active { transform: translateY(1px); }
+  .wdot {
+    display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+    background: #16a34a; margin-right: 7px; vertical-align: 1px;
+    box-shadow: 0 0 0 3px rgba(22, 163, 74, .12);
+  }
+
+  /* 主卡片：状态条 + KPI + 页脚 */
   .hero {
     position: relative; overflow: hidden; color: var(--txt);
     border-radius: 18px;
@@ -319,21 +372,7 @@
     content: ""; position: absolute; inset: 0; pointer-events: none;
     background: linear-gradient(160deg, rgba(255,255,255,.9), transparent 34%);
   }
-  .heroTop { display: flex; align-items: flex-start; gap: 16px; padding: 26px 26px 20px; position: relative; z-index: 1; }
-  .mast { position: relative; padding-left: 17px; min-width: 0; }
-  .mast::before {
-    content: ""; position: absolute; left: 0; top: 3px; bottom: 4px; width: 3px; border-radius: 2px;
-    background: var(--grad);
-  }
-  .eyebrow { display: flex; align-items: center; gap: 10px; font-size: 9px; letter-spacing: 2.5px; color: #57627a; font-weight: 700; text-transform: uppercase; }
-  .eyebrow i { width: 20px; height: 1px; background: #c9cff0; }
-  .hero h1 { font-size: 27px; margin: 7px 0 0; font-weight: 800; letter-spacing: -.6px; color: var(--txt); background: none; -webkit-text-fill-color: var(--txt); }
-  .hero .sub { font-size: 11.5px; color: #5f6b7d; margin-top: 5px; letter-spacing: .2px; }
-  .hero .wallet {
-    flex: none; margin-top: 2px; padding: 8px 15px; border-radius: 999px; font-size: 12px; font-weight: 700; color: #22304a;
-    background: #fff; border: 1px solid #e2e6f2; box-shadow: 0 1px 2px rgba(16,27,44,.05);
-  }
-  .hero .wallet:hover { background: #f7f8ff; border-color: #d3daf0; }
+  .hero > .nbar:first-child { border-top: 0; }
   .wdot {
     display: inline-block; width: 6px; height: 6px; border-radius: 50%;
     background: #16a34a; margin-right: 7px; vertical-align: 1px;
@@ -451,14 +490,6 @@
   .top, .statusBar, .kpis { display: none !important; }
 
   @media (max-width: 940px) {
-    .heroTop { padding: 19px 17px 15px; gap: 12px; }
-    .mast { padding-left: 13px; }
-    .mast::before { width: 2px; }
-    .eyebrow { font-size: 8px; letter-spacing: 1.9px; gap: 7px; }
-    .eyebrow i { width: 14px; }
-    .hero h1 { font-size: 22px; margin-top: 6px; letter-spacing: -.4px; }
-    .hero .sub { font-size: 10px; margin-top: 4px; }
-    .hero .wallet { padding: 7px 12px; font-size: 11px; }
     .hII { grid-template-columns: 1fr; }
     .hII .hring { padding: 14px 14px 6px; }
     .hII .ring { width: 108px; height: 108px; }
@@ -497,6 +528,17 @@
   .sk { display: inline-block; height: 12px; border-radius: 5px; background: linear-gradient(90deg, #eceffa 25%, #f7f8fe 37%, #eceffa 63%); background-size: 300% 100%; animation: sk 1.3s ease-in-out infinite; }
   .sk-lg { height: 20px; border-radius: 6px; }
   @keyframes sk { 0% { background-position: 100% 0; } 100% { background-position: 0 0; } }
+  /* 内容入场：轻微上浮 + 淡入，区块错开，别整页同时弹出 */
+  @keyframes rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+  .enter > * { animation: rise .42s cubic-bezier(.22,.61,.36,1) both; }
+  .enter > *:nth-child(1) { animation-delay: 0ms; }
+  .enter > *:nth-child(2) { animation-delay: 60ms; }
+  .enter > *:nth-child(3) { animation-delay: 110ms; }
+  .enter > *:nth-child(4) { animation-delay: 150ms; }
+  .enter > *:nth-child(n+5) { animation-delay: 190ms; }
+  /* 主按钮 hover 上浮，与参考站一致 */
+  .dockActs .cta:not(:disabled):hover { transform: translateY(-1px); box-shadow: 0 8px 20px rgba(59,70,240,.28); }
+  .wallet:hover { background: var(--brand-soft2); }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
   }
@@ -506,17 +548,22 @@
 </style>
 </head>
 <body>
+<header class="topbar" id="hdr">
+  <div class="brand">
+    <span class="mark">H</span>
+    <div>
+      <h1>HELIX 奖励领取和涡轮</h1>
+      <p>Anubis Chain · 领取 → 涡轮 → 激活</p>
+    </div>
+  </div>
+  <div class="hright">
+    <div class="network">ANUBIS</div>
+    <button class="wallet" id="btnConnect">连接钱包</button>
+  </div>
+</header>
+
 <div class="wrap">
   <section class="hero">
-    <div class="heroTop">
-      <div class="mast">
-        <div class="eyebrow"><span>Awake Helix</span><i></i><span>Anubis 6714</span></div>
-        <h1>统一涡轮</h1>
-        <div class="sub">领取排放与空投 · 汇入 Turbine · 确认激活</div>
-      </div>
-      <div class="sp"></div>
-      <button class="wallet" id="btnConnect">连接钱包</button>
-    </div>
     <div class="nbar skel" id="nbar"></div>
     <div class="hII" id="kpis"></div>
     <div class="heroFoot"><div class="status" id="status"></div></div>
