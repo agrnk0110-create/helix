@@ -25,7 +25,16 @@
     POWER: '0x9E68F61E2615cc1D2C4a2D0026bFc1EBFdf68C1b',
     VE: '0x52D7f7745D4Ba3dE6C3A0B503815878aeE7eDf14',
     CLOCK: '0x6C5352E15A8327C3F44898FE220100Edc2989C58',
+    GAUGE: '0x5DDC8a13eaBda89593BEB885aB8b2afda26a3587',
   };
+
+  // Gauge LP 排放的三个池（index.js 里的 AILGNS_*_PAIR）。领取走 GaugeLpManager.claim(pair)，
+  // 链上核实：AiLGNS 直接从 GLM 转到用户钱包（不进 Turbine）。
+  const GAUGE_POOLS = [
+    { pair: '0xc5029d6e80D2FDCE321B2b51010E9Ce3b1eDf1a2', name: 'AiLGNS/LGNS' },
+    { pair: '0xbfAaE809C1803eC4ae73A506309b3036c48D65A8', name: 'AiLGNS/gLGNS' },
+    { pair: '0x39BA6313F3C59CaC5611b8CF308D084551E9D60F', name: 'AiLGNS/A' },
+  ];
 
   const ABI = {
     vault: [
@@ -53,6 +62,12 @@
       'function totalPowerOf(address) view returns (uint256)',
       'function activePowerOf(address) view returns (uint256)',
       'function pendingPowerOf(address) view returns (uint256)',
+    ],
+    gauge: [
+      'function pendingRewardOf(address pair, address user) view returns (uint256)',
+      'function lpOf(address pair, address user) view returns (uint256)',
+      'function totalUserS(address pair) view returns (uint256)',
+      'function claim(address pair)',
     ],
     clock: ['function currentEpoch() view returns (uint256)', 'function minLockEpochs() view returns (uint256)', 'function maxLockEpochs() view returns (uint256)'],
     ve: [
@@ -116,7 +131,7 @@
   const cfg = loadCfg();
   function saveCfg() { try { localStorage.setItem(KEY_CFG, JSON.stringify(cfg)); } catch {} }
 
-  const VERSION = '0.9.0';
+  const VERSION = '0.9.2';
 
   // 上次快照：冷启动时先把上一次的数字灰字显示出来，不再白屏等链上
   const SNAP_KEYS = ['staticAmount', 'dynamicAmount', 'dynamicGross', 'lpAmount', 'total', 'grossTotal',
@@ -182,6 +197,7 @@
     lastRun: (() => { try { return JSON.parse(localStorage.getItem(KEY_RUN) || 'null'); } catch { return null; } })(),
     attempt: null, dayCache: { day: null, at: 0 },
     proofCache: null, inflight: null, fetching: false, lockCheckAt: 0, claimRows: null, _bodyHTML: null,
+    gaugeSel: null, gaugeDone: {}, gaugeOpen: false,
   };
   // 本次会话自管的 nonce 提示：一键领取连发多笔时，防止公共节点 pending 滞后导致 nonce 撞车
   const nonceHint = {};
@@ -314,6 +330,7 @@
       power: new ethers.Contract(ADDR.POWER, ABI.power, prov),
       clock: new ethers.Contract(ADDR.CLOCK, ABI.clock, prov),
       ve: new ethers.Contract(ADDR.VE, ABI.ve, prov),
+      gauge: new ethers.Contract(ADDR.GAUGE, ABI.gauge, prov),
     };
   }
   async function getSigner() {
@@ -555,6 +572,7 @@
       power: { total: 0n, active: 0n, pending: 0n, decayed: 0n },
       epoch: 0,
       ve: { count: 0, permanent: 0, principal: 0n, remaining: 0n, released: 0n, claimable: 0n, perEpoch: 0n, lastEpochEnd: 0, ids: [], closed: 0 },
+      gauge: { pools: [], total: 0n },
     };
 
     // 钱包是否在正确链上（本地调用，几十毫秒），决定优先走钱包还是公共 RPC
@@ -568,7 +586,7 @@
     const proofPromise = awaitProof(account, 3500);
 
     await withRead(async (prov) => {
-      const { vault, turbine, lp, dai, ailgns, power, clock, ve } = contracts(prov);
+      const { vault, turbine, lp, dai, ailgns, power, clock, ve, gauge } = contracts(prov);
       const rd = (label, p, fb) => Promise.resolve(p).catch((e) => { out.notes.push(`${label}读取失败：${shortErr(e)}`); return fb; });
 
       // 第一轮：全部链上读取一次性并发（JSON-RPC 批处理会合成一个 HTTP 请求）
@@ -597,6 +615,17 @@
       Object.assign(out, { h, daiBal, allowance, walletAilgns, feeBps, lockSeconds, lpAmount: lpAmt, unlockable: claimable });
       out.power = { total: powerTotal, active: powerActive, pending: powerPending, decayed: powerTotal > powerActive + powerPending ? powerTotal - powerActive - powerPending : 0n };
       out.epoch = Number(epoch) || 0;
+
+      // Gauge LP 排放：三个池分别读「我的 LP / 池总份额 / 待领」，与主流程并行
+      await Promise.all(GAUGE_POOLS.map(async (g, i) => {
+        const [gLp, gTot, gPend] = await Promise.all([
+          rd('Gauge 我的 LP', gauge.lpOf(g.pair, account), 0n),
+          rd('Gauge 池份额', gauge.totalUserS(g.pair), 0n),
+          rd('Gauge 待领', gauge.pendingRewardOf(g.pair, account), 0n),
+        ]);
+        out.gauge.pools[i] = { pair: g.pair, name: g.name, lp: gLp, totalS: gTot, pending: gPend };
+      }));
+      out.gauge.total = out.gauge.pools.reduce((a, b) => a + (b ? b.pending : 0n), 0n);
       out.coreMs = Date.now() - t0;
       if (onStage) onStage(out, 'core');
 
@@ -766,17 +795,29 @@
       }
       if (pre.lpAmount > 0n) steps.push({ name: 'LP 空投', amount: pre.lpAmount,
         call: (c, rc, a) => sendTx(c.lp, rc.lp, 'claim', [], a) });
+      // Gauge LP 排放：每个勾选的池一笔 claim(pair)，直接到钱包（不进 Turbine）
+      const gaugeTodo = ((pre.gauge && pre.gauge.pools) || []).filter(Boolean)
+        .filter((x) => !S.gaugeDone[x.pair] && x.pending > 0n && isGaugeSel(x.pair));
+      gaugeTodo.forEach((x) => {
+        steps.push({
+          name: `Gauge LP · ${x.name}`,
+          amount: x.pending,
+          call: (c, rc, a) => sendTx(c.gauge, rc.gauge, 'claim', [x.pair], a),
+          after: () => { S.gaugeDone[x.pair] = true; },
+        });
+      });
       if (pre.unlockable > 0n) steps.push({ name: '解锁锁仓', amount: pre.unlockable, kind: 'unlock' });
       if (pre.ve && pre.ve.claimable > 0n) steps.push({ name: 'veAiLGNS 本金', amount: pre.ve.claimable, kind: 've' });
 
       if (!steps.length) {
         log('今日三笔均为 0，也没有到期的锁仓或本金', 'warn');
-        toast('今日无可领取');
+        toast('info', '今日无可领取', '明天结算后再来');
         return;
       }
 
+      resShow('pending', '正在领取', `共 ${steps.length} 项 · 请在钱包确认`);
       const claimSteps = steps.filter((x) => !x.kind);
-      log(`共 ${steps.length} 项待领取，进涡轮 ${fmt(pre.total, 6)} AiLGNS`);
+      log(`共 ${steps.length} 项待领取，其中进涡轮 ${fmt(pre.total, 6)} AiLGNS`);
       const signer = await getSigner();
       const C = contracts(signer);
       const RC = contracts(getRpcProvider());
@@ -802,6 +843,7 @@
             const tx = await s.call(C, RC, account);
             log(`已发送 ${tx.hash.slice(0, 12)}… 等待确认`);
             await tx.wait();
+            if (s.after) s.after();
             rows[i].status = 'ok';
             log(`${s.name} ✓`, 'ok');
           }
@@ -819,19 +861,19 @@
       render();
 
       if (fails) {
-        toast(`${okCount} 笔成功，${fails} 笔失败`, true);
+        toast('bad', `${okCount} 笔成功，${fails} 笔失败`, '可再点一次补领失败的');
         log(`领取结束：${okCount} 成 ${fails} 败，可再点一次补领失败的`, 'warn');
         return;
       }
 
       if (claimSteps.length) S.lastRun = { day: S.pre.day, at: Date.now() };
       try { localStorage.setItem(KEY_RUN, JSON.stringify(S.lastRun)); } catch {}
-      log('领取完成：排放进 Turbine，解锁与本金已回钱包', 'ok');
-      toast(`领取完成，${fmt(S.pre.h, 6)} AiLGNS 待激活`);
+      log('领取完成：排放进 Turbine，LP 排放 / 解锁 / 本金已回钱包', 'ok');
+      toast('ok', '领取完成', `${fmt(S.pre.h, 6)} AiLGNS 待激活`);
       if (S.pre.notes.length) log(S.pre.notes.join('；'), 'warn');
     } catch (e) {
       log(`执行失败：${shortErr(e)}`, 'err');
-      toast(`失败：${shortErr(e)}`, true);
+      toast('bad', '执行失败', shortErr(e));
     } finally {
       busy(false);
     }
@@ -848,7 +890,7 @@
     if (code === '0x') throw new Error('当前网络找不到 Turbine 合约（请检查钱包网络）');
     const C0 = contracts(prov);
     const h = await C0.turbine.claimedBalance(account);
-    if (h === 0n) { toast('Turbine 待激活余额为 0'); return null; }
+    if (h === 0n) { toast('warn', '待激活余额为 0', '先把领取额度领进涡轮'); return null; }
 
     let amount = h;
     const capCfg = Number(cfg.maxActivate) || 0;
@@ -910,16 +952,16 @@
     const left = S.pre.h;
     const lockH = Math.round(Number(S.pre.lockSeconds || 86400) / 3600);
     if (left > 0n) {
-      toast(`已激活，剩余 ${fmt(left, 6)} AiLGNS 可再激活一次`);
+      toast('ok', '已激活', `剩余 ${fmt(left, 6)} AiLGNS 可再激活一次`);
     } else {
-      toast(`激活成功，${lockH} 小时后可解锁`);
+      toast('ok', '激活成功', `${lockH} 小时后可解锁`);
     }
   }
 
   async function runActivate() {
     if (S.busy) return;
     const account = S.pre && S.pre.account;
-    if (!account) { toast('请先连接钱包并刷新'); return; }
+    if (!account) { toast('warn', '请先连接钱包', '连上后再点激活'); return; }
 
     busy(true);
     let plan = null;
@@ -927,7 +969,7 @@
       plan = await prepareActivate(account);
     } catch (e) {
       log(`准备激活失败：${shortErr(e)}`, 'err');
-      toast(`无法激活：${shortErr(e)}`, true);
+      toast('bad', '无法激活', shortErr(e));
       return;
     } finally {
       busy(false);
@@ -957,11 +999,12 @@
     if (!ok) { log('已取消激活'); return; }
 
     busy(true);
+    resShow('pending', '正在激活', `${fmt(plan.amount, 6)} AiLGNS · 最多 ${fmt(plan.maxDaiIn, 4)} DAI`);
     try {
       await executeActivate(account, plan);
     } catch (e) {
       log(`激活失败：${shortErr(e)}`, 'err');
-      toast(`激活失败：${shortErr(e)}`, true);
+      toast('bad', '激活失败', shortErr(e));
       try { S.pre = await preflight(account); render(); } catch (_) {}
     } finally {
       busy(false);
@@ -1138,19 +1181,52 @@
     if (!box) return;
     box.innerHTML = logs.map((l) => `<div class="${l.kind}" title="${esc(l.msg)}">[${l.t}] ${esc(l.msg)}</div>`).join('');
     box.scrollTop = box.scrollHeight;
-    el('logCount').textContent = String(logs.length);
+    const lc = el('logCount');
+    if (lc) lc.textContent = String(logs.length);
   }
   function esc(s) {
     return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
 
   let toastTimer = null;
-  function toast(msg, isErr) {
-    const t = el('toast');
-    t.textContent = msg;
-    t.className = 'toast on' + (isErr ? ' err' : '');
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { t.className = 'toast'; }, 4200);
+  // 操作反馈：顶部通栏结果条（对齐 helix-awake/power）
+  // 三态：pending(已发出/等待确认) → ok(绿) / bad(红) / warn(橙)；info 用于普通提示
+  // 动钱的动作不自动消失，只有点 × 才收；info 类 6 秒自动收
+  const RES_ICON = { ok: '✓', bad: '!', warn: '!', pending: '⋯', info: 'i' };
+  let resTimer = null;
+  function resShow(kind, title, sub, autoHideMs) {
+    const box = el('res');
+    if (!box) return;
+    box.setAttribute('data-k', kind || 'info');
+    const ic = el('resI');
+    if (ic) {
+      ic.className = 'ric' + (kind === 'pending' ? ' busy' : '');
+      ic.textContent = RES_ICON[kind] || '·';
+    }
+    const t = el('resT');
+    const sm = el('resS');
+    if (t) t.textContent = title || '';
+    if (sm) sm.textContent = sub || '';
+    box.classList.add('on');
+    document.body.classList.add('hasres');
+    // 两行文案在窄屏会折行，实测高度再撑开页面，避免压住页头
+    document.body.style.setProperty('--resh', box.offsetHeight + 'px');
+    clearTimeout(resTimer);
+    if (autoHideMs) resTimer = setTimeout(resHide, autoHideMs);
+  }
+  function resHide() {
+    const box = el('res');
+    if (!box) return;
+    box.classList.remove('on');
+    document.body.classList.remove('hasres');
+    document.body.style.removeProperty('--resh');
+    clearTimeout(resTimer);
+  }
+
+  // 兼容原 toast(kind, title, sub) 调用：走同一个通栏结果条
+  function toast(kind, title, sub) {
+    if (arguments.length === 2) { sub = ''; }
+    resShow(kind, title, sub, kind === 'info' ? 6000 : 0);
   }
 
   const el = (id) => document.getElementById(id);
@@ -1299,6 +1375,84 @@
         </div>
       </div>`;
   }
+  // ── C2 版式：品牌渐变总数 + 两栏构成 + 涡轮行 ──
+  function c2Kpi(p) {
+    const veClaim = (p.ve && p.ve.claimable) || 0n;
+    const total = (p.total || 0n);
+    const release = (p.unlockable || 0n) + veClaim;
+    const gAmt = gaugeSelAmount();
+    const sum = total + release + gAmt;
+    const loading = p.stage === 'core';
+    const big = loading
+      ? '<b class="sk sk-lg" style="width:150px;display:inline-block;height:34px"></b>'
+      : `${fmt(sum, 6)}<i>AiLGNS</i>`;
+    const split = loading
+      ? '<span class="sk" style="width:70px;display:inline-block"></span>'
+      : `<span>奖励 <b>${fmt(total, 6)}</b></span><span>LP 排放 <b>${fmt(gAmt, 6)}</b></span><span>释放 <b>${fmt(release, 6)}</b></span>`;
+    const hasClaim = sum > 0n;
+    return `<div class="c2kpi${hasClaim ? ' has' : ''}"><div class="lab">今天可领</div><div class="amt">${big}</div><div class="split">${split}</div></div>`;
+  }
+
+  function c2Col(tag, total, rows, loading) {
+    const head = loading
+      ? '<b class="sk sk-lg" style="width:66px;display:inline-block"></b>'
+      : `${fmt(total || 0n, 6)}<i>AiLGNS</i>`;
+    const body = loading
+      ? '<li><span class="sk" style="width:100%"></span></li>'
+      : rows.map(([n, v]) => `<li class="${(v || 0n) > 0n ? '' : 'zero'}"><span>${n}</span><b>${(v || 0n) > 0n ? fmt(v, 6) : '—'}</b></li>`).join('');
+    return `<section class="c2col"><div class="tag">${tag}</div><div class="n">${head}</div><ul>${body}</ul></section>`;
+  }
+
+  function c2Grid(p) {
+    const veClaim = (p.ve && p.ve.claimable) || 0n;
+    const unlock = p.unlockable || 0n;
+    const loading = p.stage === 'core';
+    const capped = p.grossTotal > p.total
+      ? `<div class="hint warn" style="padding:9px 2px 0">额度合计 ${fmt(p.grossTotal, 6)}，其中 ${fmt(p.grossTotal - p.total, 6)} 受 NFT 额度限制，留在金库</div>`
+      : '';
+    return `<div class="c2grid">
+      ${c2Col('① 领取奖励', p.total + gaugeSelAmount(), [
+        ['个人排放', p.staticAmount],
+        ['社区排放', p.dynamicGross],
+        ['LP 空投', p.lpAmount],
+        ['Gauge LP 排放', gaugeSelAmount()],
+      ], loading)}
+      ${c2Col('② 释放', unlock + veClaim, [
+        ['涡轮解锁', unlock],
+        ['ve 本金', veClaim],
+        ['锁仓中', p.lockedAmount],
+      ], loading)}
+    </div>${capped}`;
+  }
+
+  function c2Turb(p) {
+    const q = p.quote || { total: 0n };
+    const loading = p.stage === 'core';
+    const amt = loading ? '—' : (p.h > 0n ? fmt(p.h, 6) : '—');
+    const cost = q.total > 0n
+      ? `花 ${fmt(q.total, 4)} DAI`
+      : (p.h > 0n ? '报价读取中' : '领取后可激活');
+    const lockH = Math.round(Number(p.lockSeconds || 86400) / 3600);
+    const lockRows = (p.lockCount > 0 || p.lockedAmount > 0n || p.unlockable > 0n) ? `
+      <ul>
+        <li><span>锁仓中</span><b>${loading ? '—' : fmt(p.lockedAmount, 6)}</b></li>
+        <li class="cd"><span>到期可领</span><b>${loading ? '—' : fmt(p.unlockable, 6)}${
+          p.lockedCount > 0 && p.nextUnlock ? ` · <i id="cdown" style="font-style:normal">${fmtCountdown(p.nextUnlock)}</i>` : ''
+        }</b></li>
+      </ul>` : '';
+    return `<section class="c2col c2turb">
+      <div class="head">
+        <div>
+          <div class="tag">③ 涡轮</div>
+          <div class="n">${amt}<i>AiLGNS</i></div>
+          <div class="sub">按实时价买入 · 锁 ${lockH}h 后回钱包</div>
+        </div>
+        <div class="v">${cost}</div>
+      </div>
+      ${lockRows}
+    </section>`;
+  }
+
   function kpiSkeleton(k) {
     return `<div><span>${k}</span><b class="sk sk-lg" style="width:58%;margin:6px 0 7px"></b><i class="sk" style="width:40%"></i></div>`;
   }
@@ -1370,24 +1524,205 @@
     return `<section class="card pcard"><div class="dual">${powerHtml}${veHtml}</div></section>`;
   }
 
+
+  /* ------------------------------------------------------------------ */
+  /* Gauge LP 排放（方案 2：折叠账本 + 勾选，默认折叠、默认全选）        */
+  /* ------------------------------------------------------------------ */
+  const pctOf = (a, b) => (!b || b === 0n ? 0 : Number(a) / Number(b) * 100);
+
+  function gaugePools() {
+    const g = S.pre && S.pre.gauge;
+    return g && Array.isArray(g.pools) ? g.pools.filter(Boolean) : [];
+  }
+  function gaugeAvail() {
+    return gaugePools().filter((x) => !S.gaugeDone[x.pair] && x.pending > 0n);
+  }
+  // S.gaugeSel === null 表示「全部可领的都选上」（新数据进来也自动全选）
+  function isGaugeSel(pair) {
+    if (!S.gaugeSel) return gaugeAvail().some((x) => x.pair === pair);
+    return S.gaugeSel.has(pair);
+  }
+  function gaugeSelSet() {
+    return S.gaugeSel ? new Set(S.gaugeSel) : new Set(gaugeAvail().map((x) => x.pair));
+  }
+
+  function gaugeSelAmount() {
+    return gaugeAvail().filter((x) => isGaugeSel(x.pair)).reduce((a, b) => a + b.pending, 0n);
+  }
+
+  function gaugeCard(p) {
+    if (!p) return '';
+    const pools = gaugePools();
+    if (!pools.length) return '';
+    const loading = p.stage === 'core';
+    const total = pools.reduce((a, b) => a + b.pending, 0n);
+    const avail = gaugeAvail();
+    const cnt = avail.filter((x) => isGaugeSel(x.pair)).length;
+    const amt = avail.filter((x) => isGaugeSel(x.pair)).reduce((a, b) => a + b.pending, 0n);
+    const allOn = avail.length > 0 && avail.every((x) => isGaugeSel(x.pair));
+    const open = !!S.gaugeOpen;
+    const rows = pools.map((x) => {
+      const done = S.gaugeDone[x.pair] || x.pending === 0n;
+      const on = !done && isGaugeSel(x.pair);
+      const pc = pctOf(x.lp, x.totalS);
+      const sub = done
+        ? '已领取 · 已到钱包'
+        : (x.lp > 0n ? `我的 LP ${fmt(x.lp, 2)}${pc > 0 ? ` · 占池 ${pc.toFixed(2)}%` : ''}` : '未提供 LP');
+      return `<tr data-gpair="${x.pair}" class="${on ? 'on' : ''}${done ? ' done' : ''}">
+        <td style="width:26px"><span class="gck${on ? ' on' : ''}"><span>✓</span></span></td>
+        <td><span class="nm">${esc(x.name)}</span><span class="sm">${sub}</span></td>
+        <td class="rt">${done ? '—' : fmt(x.pending, 6)}</td>
+      </tr>`;
+    }).join('');
+    return `<section class="gfold${open ? ' open' : ''}" id="gfold">
+      <div class="grow" data-gg="toggle">
+        <div>
+          <div class="lab">Gauge LP 排放</div>
+          <div class="vb">${loading ? '—' : fmt(total, 6)}<i>AiLGNS</i></div>
+        </div>
+        <div class="rt"><span>${pools.length} 个池 · 明细</span><span class="gchev">▾</span></div>
+      </div>
+      <div class="gbody" id="gbody" style="max-height:${open ? 'none' : '0'}">
+        <div class="ginner">
+          <div class="gselall"><span>领取后直接到钱包，每池一笔</span>
+            <span style="display:flex;align-items:center;gap:6px">全选<span class="gck${allOn ? ' on' : ''}" data-gg="all"><span>✓</span></span></span></div>
+          <table class="gtable">
+            <thead><tr><th style="width:26px"></th><th>池</th><th class="rt">可领 AiLGNS</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+        <div class="gbar">
+          <div class="sum">已选 <b>${cnt} 个池 · 需签 ${cnt} 笔</b></div>
+          <span class="gtip">随下方「一键领取」一起领</span>
+        </div>
+      </div>
+    </section>`;
+  }
+
+  function bindGauge() {
+    const root = el('gfold');
+    if (!root) return;
+    const head = root.querySelector('[data-gg="toggle"]');
+    if (head) head.onclick = () => {
+      S.gaugeOpen = !S.gaugeOpen;
+      root.classList.toggle('open', S.gaugeOpen);
+      const body = el('gbody');
+      if (!body) return;
+      if (S.gaugeOpen) {
+        body.style.maxHeight = body.scrollHeight + 'px';
+        setTimeout(() => { if (S.gaugeOpen) body.style.maxHeight = 'none'; }, 480);
+      } else {
+        body.style.maxHeight = body.scrollHeight + 'px';
+        requestAnimationFrame(() => { body.style.maxHeight = '0px'; });
+      }
+    };
+    root.querySelectorAll('[data-gpair]').forEach((tr) => {
+      tr.onclick = () => {
+        const pair = tr.getAttribute('data-gpair');
+        if (S.gaugeDone[pair]) return;
+        const sel = gaugeSelSet();
+        if (sel.has(pair)) sel.delete(pair); else sel.add(pair);
+        S.gaugeSel = sel;
+        refreshGaugeUI();
+      };
+    });
+    const all = root.querySelector('[data-gg="all"]');
+    if (all) all.onclick = (e) => {
+      e.stopPropagation();
+      const set = gaugeSelSet();
+      const list = gaugeAvail();
+      const on = list.length > 0 && list.every((x) => set.has(x.pair));
+      list.forEach((x) => { if (on) set.delete(x.pair); else set.add(x.pair); });
+      S.gaugeSel = set;
+      refreshGaugeUI();
+    };
+  }
+
+  function refreshGaugeUI() {
+    const root = el('gfold');
+    if (!root) return;
+    const pools = gaugePools();
+    let cnt = 0;
+    let amt = 0n;
+    pools.forEach((x) => {
+      const tr = root.querySelector(`[data-gpair="${x.pair}"]`);
+      if (!tr) return;
+      const done = S.gaugeDone[x.pair] || x.pending === 0n;
+      const on = !done && isGaugeSel(x.pair);
+      tr.classList.toggle('on', on);
+      const ck = tr.querySelector('.gck');
+      if (ck) ck.classList.toggle('on', on);
+      if (on) { cnt += 1; amt += x.pending; }
+    });
+    const avail = gaugeAvail();
+    const allOn = avail.length > 0 && avail.every((x) => isGaugeSel(x.pair));
+    const all = root.querySelector('[data-gg="all"]');
+    if (all) all.classList.toggle('on', allOn);
+    const sum = root.querySelector('.gbar .sum b');
+    if (sum) sum.textContent = `已选 ${cnt} 个池 · 需签 ${cnt} 笔`;
+    const tip = root.querySelector('.gtip');
+    if (tip) tip.textContent = cnt ? `含 ${fmt(amt, 6)} AiLGNS` : '未勾选池，本次不领 LP 排放';
+  }
+
+  async function runGaugeClaim() {
+    if (S.busy) return;
+    const todo = gaugeAvail().filter((x) => isGaugeSel(x.pair));
+    if (!todo.length) { toast('info', '还没选池子', '先勾选要领取的池'); return; }
+    const account = S.account || await connect();
+    if (!account) return;
+    S.account = String(account).toLowerCase();
+    busy(true);
+    try {
+      const signer = await getSigner();
+      const C = contracts(signer);
+      const RC = contracts(getRpcProvider());
+      resShow('pending', '正在领取 LP 排放', `共 ${todo.length} 笔 · 每池一笔，直接到钱包`);
+      let ok = 0;
+      for (let i = 0; i < todo.length; i += 1) {
+        const x = todo[i];
+        busy(true, { i: i + 1, n: todo.length });
+        log(`Gauge LP ${i + 1}/${todo.length} · ${x.name} ${fmt(x.pending, 6)} AiLGNS`);
+        try {
+          const tx = await sendTx(C.gauge, RC.gauge, 'claim', [x.pair], S.account);
+          log(`已发送 ${tx.hash.slice(0, 12)}… 等待确认`);
+          await tx.wait();
+          S.gaugeDone[x.pair] = true;
+          if (S.gaugeSel) S.gaugeSel.delete(x.pair);
+          ok += 1;
+          log(`${x.name} ✓ 已到钱包`, 'ok');
+        } catch (e) {
+          log(`${x.name} ✗ ${shortErr(e)}`, 'err');
+        }
+      }
+      try { S.pre = await preflight(S.account); } catch (_) {}
+      S.gaugeSel = null;
+      render();
+      resHide();
+      if (ok) toast('ok', '领取完成', `${ok} 笔 AiLGNS 已到钱包`);
+      else toast('bad', '没有成功', '看下方日志里的错误');
+    } catch (e) {
+      log(`LP 排放领取失败：${shortErr(e)}`, 'err');
+      toast('bad', '执行失败', shortErr(e));
+    } finally {
+      busy(false);
+    }
+  }
+
   function renderBody() {
     const p = S.pre;
     if (!p) {
       setHtml('flow', '');
       setHtml('assetbar', '');
-      setHtml('kpis', heroIdle(S.fetching ? '正在读取' : '连接后读取'));
+      setHtml('kpis', '<div class="c2kpi"><div class="lab">今天可领</div><div class="amt" style="font-size:40px;letter-spacing:2px">—</div><div class="split"><span>奖励 —</span><span>释放 —</span><span>涡轮另算</span></div></div>');
       setHtml('body', `
-        <section class="card step">
-          <div class="sh"><span class="no">01</span><div><h3>领取排放与空投</h3><p>三笔全部进 Turbine 待激活</p></div></div>
-          ${claimRow('个人排放', 'Power 累积 · 不占 NFT 额度')}
-          ${claimRow('社区动态排放', '受 Production NFT 的 DAI 额度限制')}
-          ${claimRow('LP 空投', '领取后直接进入涡轮待激活')}
-          ${claimRow('veAiLGNS 本金', '已释放的部分领回钱包')}
-          <div class="foot"><span>本次进涡轮</span><b>—</b></div>
-        </section>
-        <section class="card step">
-          <div class="sh"><span class="no">02</span><div><h3>参与涡轮激活</h3><p>用 DAI 按实时价买入等量 AiLGNS，锁 24h</p></div></div>
-          <div class="hint">连接钱包后显示实时成本。</div>
+        <div class="c2grid">
+          <section class="c2col"><div class="tag">① 领取奖励</div><div class="n">—</div>
+            <ul><li><span>个人排放</span><b>—</b></li><li><span>社区排放</span><b>—</b></li><li><span>LP 空投</span><b>—</b></li></ul></section>
+          <section class="c2col"><div class="tag">② 释放</div><div class="n">—</div>
+            <ul><li><span>涡轮解锁</span><b>—</b></li><li><span>ve 本金</span><b>—</b></li><li><span>锁仓中</span><b>—</b></li></ul></section>
+        </div>
+        <section class="c2col c2turb">
+          <div class="head"><div><div class="tag">③ 涡轮</div><div class="n">—<i>AiLGNS</i></div><div class="sub">按实时价买入 · 锁 24h 后回钱包</div></div><div class="v">连接钱包后读取成本</div></div>
         </section>
       `);
       return;
@@ -1460,16 +1795,11 @@
       <span class="farrow">→</span>
       <span class="fstep ${stc(3)}"><span class="fn">03</span><b>领取解锁</b><small>${p.unlockable > 0n ? fmt(p.unlockable, 6) : p.lockCount > 0 ? '锁仓中' : '无'}</small></span>
     </div>`;
-    setHtml('flow', flow);
-    setHtml('kpis', heroII(p));
-    const asbar = `<div class="abt"><span>AiLGNS 分布</span><b>合计 ${fmt(p.walletAilgns + p.h + p.lockedAmount, 6)}</b></div>
-      <div class="abc">
-        <div><span>钱包</span><b>${fmt(p.walletAilgns, 6)}</b></div>
-        <div><span>待激活</span><b>${fmt(p.h, 6)}</b></div>
-        <div><span>锁仓</span><b>${fmt(p.lockedAmount, 6)}</b></div>
-      </div>`;
-    setHtml('assetbar', p.walletAilgns > 0n || p.h > 0n || p.lockedAmount > 0n ? asbar : '');
-    setHtml('body', powerCard(p) + step1 + step2 + step3 + resultCard + notes);
+    setHtml('flow', '');
+    setHtml('assetbar', '');
+    setHtml('kpis', c2Kpi(p));
+    setHtml('body', c2Grid(p) + gaugeCard(p) + c2Turb(p) + resultCard);
+    bindGauge();
   }
 
   function renderActions() {
@@ -1479,7 +1809,8 @@
     const prog = S.progress ? `领取中 ${S.progress.i}/${S.progress.n}` : '';
     const daiShort = p && p.h > 0n && q.total > 0n && p.daiBal < q.total;
     const canActivate = !b && p && p.h > 0n && !daiShort;
-    const emissionPending = p && p.total > 0n;
+    const gaugePending = gaugeSelAmount() > 0n;
+    const emissionPending = p && (p.total > 0n || gaugePending);
     const unlockPending = p && p.unlockable > 0n;
     const vePending = p && p.ve && p.ve.claimable > 0n;
     const claimPending = emissionPending || unlockPending || vePending;
@@ -1487,6 +1818,7 @@
 
     // 主按钮文案按「实际要做什么」组合，避免出现三个按钮
     const parts = [];
+    const claimTotal = (p ? (p.total || 0n) + (p.unlockable || 0n) + ((p.ve && p.ve.claimable) || 0n) : 0n) + (p ? gaugeSelAmount() : 0n);
     if (emissionPending) parts.push('排放');
     if (unlockPending) parts.push('解锁');
     if (vePending) parts.push('本金');
@@ -1495,18 +1827,18 @@
       if (unlockPending) cta = `领取解锁 ${fmt(p.unlockable, 6)}`;
       else if (vePending) cta = `领取本金 ${fmt(p.ve.claimable, 6)}`;
     } else if (parts.length) {
-      cta = `一键领取 · ${parts.join(' + ')}`;
+      cta = `一键领取 ${fmt(claimTotal, 4)}`;
     }
     if (b && S.progress) cta = prog;
 
     let title = '连接钱包开始';
-    let sub = '连上后自动预检三笔可领金额';
+    let sub = '连上后自动预检各项可领金额（含 Gauge LP）';
     if (!p && S.account) { title = '正在读取链上数据'; sub = '稍候，正在拉取三笔可领额度'; }
     if (p) {
       if (emissionPending && (unlockPending || vePending)) {
         title = '下一步 · 领取排放与解锁';
-        sub = vePending ? '排放 + 到期解锁 + 已释放本金，一起领' : '排放三笔 + 到期解锁一起领，免费';
-      } else if (emissionPending) { title = '下一步 · 领取排放'; sub = '三笔一起领，免费，只付 gas'; }
+        sub = vePending ? '排放 + LP 排放 + 到期解锁 + 本金，一起领' : '排放 + LP 排放 + 到期解锁一起领，免费';
+      } else if (emissionPending) { title = '下一步 · 领取排放'; sub = '排放 + LP 排放一起领，免费，只付 gas'; }
       else if (unlockPending && vePending) { title = '下一步 · 领取解锁与本金'; sub = `解锁 ${fmt(p.unlockable, 6)} + 本金 ${fmt(p.ve.claimable, 6)} AiLGNS`; }
       else if (unlockPending) { title = '下一步 · 领取解锁'; sub = `可领 ${fmt(p.unlockable, 6)} AiLGNS`; }
       else if (vePending) { title = '下一步 · 领取本金'; sub = `已释放 ${fmt(p.ve.claimable, 6)} AiLGNS 领回钱包`; }
@@ -1695,6 +2027,7 @@
   /* ------------------------------------------------------------------ */
 
   function bindSettings() {
+    if (!el('cfgCard')) return;
     const KEY_OPEN = 'helix.web.cfgOpen';
     const syncSum = () => {
       const slip = (Number(cfg.slippageBps) / 100).toFixed(2).replace(/\.00$/, '');
@@ -1770,6 +2103,8 @@
     }
 
     bindSettings();
+    { const rx = el('resX'); if (rx) rx.onclick = () => resHide(); }
+    resHide();
     render();
     renderLog();
     // 版本号实时显示：改代码时忘了同步 index.html 的硬编码版本，用户无法判断加载的是哪一版
@@ -1812,6 +2147,13 @@
     setInterval(tickCountdown, 1_000);
     setInterval(() => { tickAuto().catch(() => {}); }, 30_000);
     setInterval(() => { if (!S.busy && !document.hidden) refresh().catch(() => {}); }, 60_000);
+  }
+
+  // 本地预览钩子（仅 127.0.0.1 / localhost 生效）
+  if (location.hostname === '127.0.0.1' || location.hostname === 'localhost') {
+    window.__mockPre = (p, acct) => { S.pre = p; if (acct) { S.account = '0x12ab34cd5678ef9012345678abcd9F3'; S.chainOk = true; S.stage = 'ready'; } render(); if (typeof renderStatus === 'function') renderStatus(); };
+    window.__mockOpen = () => { S.gaugeOpen = true; render(); };
+    window.__mockSel = (n) => { const a = gaugeAvail(); S.gaugeSel = new Set(a.slice(0, n).map((x) => x.pair)); render(); return S.gaugeSel.size; };
   }
 
   if (document.readyState === 'loading') {

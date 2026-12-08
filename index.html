@@ -12,7 +12,7 @@
 <title>HELIX 奖励领取和涡轮</title>
 <style>
   :root {
-    --bg: #f2f4ff;
+    --bg: #f6f4ff;
     --surface: #ffffff;
     --inset: #f8f9ff;
     --line: #e6e9f5;
@@ -38,7 +38,7 @@
     background:
       radial-gradient(900px 480px at 4% -10%, rgba(25,48,247,.08), transparent 60%),
       radial-gradient(820px 460px at 98% -8%, rgba(192,11,234,.07), transparent 58%),
-      #eef1fa;
+      #f6f4ff;
     color: var(--txt);
     font: 14px/1.6 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
     min-height: 100vh;
@@ -244,24 +244,11 @@
   #mBody .row { padding: 6px 0; }
   .acts { display: flex; gap: 8px; margin-top: 13px; }
   .acts button { flex: 1; }
-  .toast {
-    position: fixed; left: 50%; bottom: 20px; transform: translate(-50%, 10px);
-    max-width: min(92vw, 500px); padding: 9px 14px; border-radius: 10px;
-    background: #101b2c; color: #fff; font-size: 11.5px; line-height: 1.5;
-    opacity: 0; pointer-events: none; transition: opacity .18s ease, transform .18s ease; z-index: 120;
-  }
-  .toast.on { opacity: 1; transform: translate(-50%, 0); }
-  .toast.err { background: #b91c1c; }
 
   /* 手机 */
   @media (max-width: 940px) {
     body { padding: 0 0 calc(200px + env(safe-area-inset-bottom)); }
     .wrap { padding: 10px 10px 0; }
-    .topbar { padding: 12px 16px; gap: 10px; }
-    .topbar .mark { width: 34px; height: 34px; border-radius: 10px; font-size: 17px; }
-    .topbar h1 { font-size: 15px; }
-    .topbar .brand p { font-size: 10px; }
-    .topbar .wallet { padding: 7px 11px; font-size: 11px; }
     .heroStats { grid-template-columns: 1fr 1fr; }
     .asbar .abc { grid-template-columns: repeat(3, minmax(0, 1fr)); justify-content: stretch; column-gap: 0; }
     .asbar .abc > div { padding-left: 12px; border-left: 1px solid #eef0fa; }
@@ -331,8 +318,9 @@
     background: linear-gradient(90deg, var(--brand1), var(--brand2));
     -webkit-background-clip: text; background-clip: text; color: transparent;
     -webkit-text-fill-color: transparent;
+    line-height: 1.55;
   }
-  .topbar .brand p { margin: 1px 0 0; color: var(--hdr-muted); font-size: 11px;
+  .topbar .brand p { margin: 1px 0 0; color: var(--hdr-muted); font-size: 11px; line-height: 1.55;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .topbar .network {
     border: 1px solid var(--hdr-line); background: var(--brand-soft2); color: var(--brand2);
@@ -347,6 +335,10 @@
   }
   .topbar .wallet:hover { background: var(--brand-soft2); box-shadow: 0 2px 10px rgba(147, 51, 234, .12); }
   .topbar .wallet:active { transform: translateY(1px); }
+  /* 页头高度对齐参考站：≤900px 内边距 12/16 → 68px；宽屏 14/28 → 72px */
+  @media (max-width: 900px) {
+    .topbar { padding: 12px 16px; gap: 10px; }
+  }
   .wdot {
     display: inline-block; width: 6px; height: 6px; border-radius: 50%;
     background: #16a34a; margin-right: 7px; vertical-align: 1px;
@@ -539,12 +531,166 @@
   /* 主按钮 hover 上浮，与参考站一致 */
   .dockActs .cta:not(:disabled):hover { transform: translateY(-1px); box-shadow: 0 8px 20px rgba(59,70,240,.28); }
   .wallet:hover { background: var(--brand-soft2); }
+
+  /* ── C2 版式：品牌渐变总数 + 两栏构成 + 涡轮行（对齐参考站） ── */
+  .hero.c2 { background: none; border: 0; box-shadow: none; border-radius: 0; overflow: visible; }
+  .hero.c2::before, .hero.c2::after { display: none; }
+  .c2kpi {
+    position: relative; overflow: hidden; border-radius: 18px; padding: 15px 17px 14px; color: #fff;
+    background: linear-gradient(135deg, #4F46E5, #9333EA);
+    box-shadow: 0 14px 30px -18px rgba(147, 51, 234, .55);
+  }
+  .c2kpi .lab { font-size: 11px; color: rgba(255,255,255,.78); letter-spacing: .02em; }
+  .c2kpi .amt { font-size: 52px; font-weight: 800; letter-spacing: -2px; line-height: 1.02; margin-top: 3px; font-variant-numeric: tabular-nums; }
+  .c2kpi .amt i { font-style: normal; font-size: 12px; font-weight: 700; color: rgba(255,255,255,.72); margin-left: 4px; letter-spacing: 0; }
+  .c2kpi .split { display: flex; gap: 16px; margin-top: 10px; font-size: 11px; font-weight: 700; color: rgba(255,255,255,.8); }
+  .c2kpi .split b { color: #fff; font-variant-numeric: tabular-nums; }
+  .c2grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px; }
+  .c2col { background: #fff; border: 1px solid var(--line); border-radius: 16px; padding: 12px 14px; min-width: 0; }
+  .c2col .tag { font-size: 10.5px; font-weight: 800; color: var(--brand2, #9333EA); }
+  .c2col .n { font-size: 22px; font-weight: 800; letter-spacing: -.4px; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .c2col .n i { font-style: normal; font-size: 10px; font-weight: 600; color: var(--dim2); margin-left: 4px; letter-spacing: 0; }
+  .c2col ul { list-style: none; margin: 7px 0 0; padding: 0; }
+  .c2col li { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; font-size: 11.5px; color: var(--dim2); border-top: 1px dashed #eef0fa; }
+  .c2col li:first-child { border-top: 0; padding-top: 2px; }
+  .c2col li b { color: var(--txt); font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .c2col li.zero b { color: var(--dim2); }
+  .c2turb { display: block; margin-top: 12px; }
+  .c2turb .head { display: flex; align-items: baseline; gap: 8px; }
+  .c2turb .head .n { margin-top: 0; }
+  .c2turb .head .v { margin-left: auto; text-align: right; font-size: 15px; font-weight: 800; font-variant-numeric: tabular-nums; }
+  .c2turb .head .v em { display: block; font-style: normal; font-size: 10.5px; font-weight: 700; color: #b45309; margin-top: 2px; }
+  .c2turb .sub { font-size: 10.5px; font-weight: 600; color: var(--dim2); margin-top: 3px; }
+  .c2turb li.cd b { color: #9333EA; }
+  @media (max-width: 560px) {
+    .c2kpi .amt { font-size: 46px; }
+    .c2grid { gap: 9px; }
+    .c2col { padding: 11px; }
+    .c2col .n { font-size: 19px; }
+  }
+  /* 操作面板按钮改成参考站的胶囊 */
+  .dock .cta { border-radius: 999px; background: linear-gradient(90deg, #4F46E5, #9333EA); box-shadow: 0 8px 18px -12px rgba(147, 51, 234, .8); }
+  .dock .cta.vio { background: linear-gradient(90deg, #4F46E5, #9333EA); }
+  .dock .cta.tonal { background: #fff; color: var(--brand2, #9333EA); border: 1px solid #C4B5FD; box-shadow: none; }
+  .dock .cta.tonal:hover:not(:disabled) { background: var(--brand-soft2, #F5F3FF); }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
   }
   @media (hover: none) {
     .dockLinks button:hover { background: transparent; }
   }
+  /* 操作反馈：参考 helix-awake/power 的顶部通栏结果条
+     动钱的动作一发起就挂到最上方，三态 pending/ok/bad/warn，不自动消失，只有点 × 才收 */
+  .res { position: fixed; left: 0; right: 0; top: 0; z-index: 95; display: none; align-items: center; gap: 11px;
+    padding: 13px 15px 14px; padding-top: calc(13px + env(safe-area-inset-top)); color: #fff;
+    background: linear-gradient(96deg,#0f9d6b,#12b981); box-shadow: 0 16px 36px -18px rgba(4,50,30,.6); }
+  .res.on { display: flex; }
+  .res[data-k="bad"] { background: linear-gradient(96deg,#c0392b,#e05a45); box-shadow: 0 16px 36px -18px rgba(90,20,10,.55); }
+  .res[data-k="warn"] { background: linear-gradient(96deg,#b8721f,#d99a2b); box-shadow: 0 16px 36px -18px rgba(110,60,10,.5); }
+  .res[data-k="pending"] { background: linear-gradient(96deg,#5b47e0,#8b5cf6); box-shadow: 0 16px 36px -18px rgba(50,30,140,.55); }
+  .res[data-k="info"] { background: linear-gradient(96deg,#20242f,#343a4b); }
+  .res .ric { flex: none; width: 30px; height: 30px; border-radius: 50%; background: rgba(255,255,255,.22);
+    display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 14px; line-height: 1; }
+  .res .ric.busy { animation: resp 1.1s ease-in-out infinite; }
+  @keyframes resp { 0%,100% { opacity: .45 } 50% { opacity: 1 } }
+  .res .rtx { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+  .res .rtx b { font-weight: 700; font-size: 13.5px; line-height: 1.35; letter-spacing: .2px;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .res .rtx span { font: 500 10.5px/1.4 "SF Mono",Menlo,monospace; opacity: .88;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-all; }
+  .res .rx { flex: none; width: 40px; height: 40px; margin: -7px -6px -7px 0; border: 0; border-radius: 50%;
+    background: rgba(255,255,255,.2); color: #fff; font-weight: 400; font-size: 15px; line-height: 1; cursor: pointer;
+    display: flex; align-items: center; justify-content: center; padding: 0; }
+  .res .rx:active { background: rgba(255,255,255,.36); }
+  body.hasres { padding-top: var(--resh, 64px); }
+
+  /* ---------- Gauge LP 排放 · 折叠账本（默认折叠 / 默认全选） ---------- */
+  .gfold{margin-top:12px;background:#fff;border:1px solid var(--line);border-radius:16px;overflow:hidden;box-shadow:var(--shadow)}
+  .gfold .grow{display:flex;align-items:center;gap:10px;padding:13px 14px;cursor:pointer;user-select:none}
+  .gfold .grow .lab{font-size:11px;font-weight:700;color:var(--dim2)}
+  .gfold .grow .vb{font-size:22px;font-weight:800;letter-spacing:-.6px;margin-top:1px;font-variant-numeric:tabular-nums}
+  .gfold .grow .vb i{font-style:normal;font-size:10px;font-weight:600;color:var(--dim2);margin-left:4px}
+  .gfold .grow .rt{margin-left:auto;display:flex;align-items:center;gap:8px;font-size:10.5px;color:var(--dim2);white-space:nowrap}
+  .gchev{width:26px;height:26px;border-radius:50%;background:#f3eeff;color:#7c3aed;display:grid;place-items:center;font-size:11px;font-weight:800;transition:transform .38s cubic-bezier(.22,1,.36,1)}
+  .gfold.open .gchev{transform:rotate(180deg);background:#e9deff}
+  .gbody{max-height:0;overflow:hidden;transition:max-height .46s cubic-bezier(.22,1,.36,1)}
+  .ginner{padding:0 14px 8px}
+  .gtable{width:100%;border-collapse:collapse;font-size:12.5px;font-variant-numeric:tabular-nums}
+  .gtable th{font-size:10.5px;font-weight:600;color:var(--dim2);text-align:left;padding:7px 0;border-bottom:1px solid var(--line)}
+  .gtable td{padding:10px 0;border-bottom:1px solid #f2f4fb;vertical-align:middle;transition:background .2s}
+  .gtable tr:last-child td{border-bottom:0}
+  .gtable .rt{text-align:right}
+  .gtable .nm{font-weight:700}
+  .gtable .sm{display:block;font-size:10.5px;color:var(--dim2);margin-top:2px}
+  .gtable tr.on td{background:#faf7ff}
+  .gtable tr.done td{opacity:.45}
+  .gtable tr.done .nm{text-decoration:line-through}
+  .gck{width:19px;height:19px;border-radius:6px;border:1.8px solid #b9c2dd;background:#fbfcff;flex:none;display:grid;place-items:center;transition:transform .18s,background .18s,border-color .18s}
+  .gck span{opacity:0;transform:scale(.4);transition:opacity .18s,transform .18s;color:#fff;font-size:11px;line-height:1}
+  .gck.on{background:var(--grad-btn);border-color:transparent;transform:scale(1.06)}
+  .gck.on span{opacity:1;transform:scale(1)}
+  .gselall{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 0 6px;font-size:11px;color:var(--dim2)}
+  .gbar{display:flex;align-items:center;gap:10px;padding:11px 14px;background:linear-gradient(180deg,#fbf9ff,#f3edff);border-top:1px solid #ece4ff}
+  .gbar .sum{font-size:10.5px;color:var(--dim2);line-height:1.3}
+  .gbar .sum b{display:block;font-size:15px;color:var(--txt)}
+  .gtip{margin-left:auto;font-size:10.5px;color:#7c3aed;font-weight:700}
+
+  /* ── B1：一屏紧凑版（合并同类卡 + 压缩排版，仅窄屏生效） ── */
+  @media (max-width: 900px) {
+    .c2kpi { padding: 11px 14px 10px; border-radius: 16px; }
+    .c2kpi .lab { font-size: 10.5px; }
+    .c2kpi .amt { font-size: 36px; letter-spacing: -1.5px; margin-top: 1px; }
+    .c2kpi .amt i { font-size: 11px; }
+    .c2kpi .split { margin-top: 7px; font-size: 10.5px; gap: 12px; }
+
+    .heroFoot .status { display: flex; gap: 10px; flex-wrap: nowrap; overflow: hidden; white-space: nowrap; font-size: 10.5px; padding: 7px 3px 0; color: var(--dim2); }
+
+    /* ① 与 ② 合成一张卡 */
+    .c2grid {
+      background: var(--surface); border: 1px solid var(--line); border-radius: 16px;
+      padding: 10px; margin-top: 8px; gap: 10px;
+    }
+    .c2grid .c2col { background: transparent; border: 0; border-radius: 0; padding: 0; }
+    .c2grid .c2col + .c2col { border-left: 1px dashed #eef0fa; padding-left: 11px; }
+    .c2col .tag { font-size: 10px; }
+    .c2col .n { font-size: 19px; margin-top: 1px; }
+    .c2col ul { margin-top: 5px; }
+    .c2col li { padding: 3px 0; font-size: 11px; }
+
+    .hint.warn { padding: 5px 2px 0; font-size: 10px; }
+
+    /* Gauge 行与涡轮合成一张卡 */
+    .gfold { border-radius: 16px 16px 0 0; border-bottom: 0; margin-top: 9px; }
+    .gfold .grow { padding: 9px 12px; }
+    .gfold .grow .vb { font-size: 19px; }
+    .gfold + .c2turb { margin-top: 0 !important; border-top: 1px dashed #eae4f8; border-radius: 0 0 16px 16px; padding: 9px 12px; }
+    .c2turb .head .n { font-size: 19px; }
+    .c2turb .head .v { font-size: 13.5px; }
+    .c2turb ul { margin-top: 4px; }
+    .c2turb li { padding: 3px 0; font-size: 11px; }
+    .c2turb .sub { font-size: 10px; margin-top: 2px; }
+
+    /* 底部按钮区压缩 */
+    .dock { padding: 9px 11px; border-radius: 14px; }
+    .dockT { font-size: 12.5px; }
+    .dockSub { font-size: 10px; margin-top: 1px; }
+    .dockActs { margin-top: 8px; gap: 6px; }
+    .dockActs .cta { padding: 9px 8px; font-size: 12px; }
+    .dockLinks button { min-height: 26px; font-size: 10.5px; }
+    footer { padding: 8px 0 10px; font-size: 10px; }
+  }
+
+  /* 顶部面板：有可领额度 → 淡绿；无额度 → 保持品牌紫 */
+  .c2kpi.has {
+    background: linear-gradient(135deg, #E7FBEF 0%, #D2F6E1 100%);
+    box-shadow: 0 12px 26px -20px rgba(16, 144, 86, .55);
+  }
+  .c2kpi.has .lab { color: #3E7C5F; }
+  .c2kpi.has .amt { color: #0B6B3A; }
+  .c2kpi.has .amt i { color: #4E8E6C; }
+  .c2kpi.has .split { color: #3E7C5F; }
+  .c2kpi.has .split b { color: #0B6B3A; }
+  .c2kpi.has .sk { background: linear-gradient(90deg, #dff3e7 25%, #eefaf3 37%, #dff3e7 63%); background-size: 300% 100%; }
 </style>
 </head>
 <body>
@@ -563,8 +709,7 @@
 </header>
 
 <div class="wrap">
-  <section class="hero">
-    <div class="nbar skel" id="nbar"></div>
+  <section class="hero c2">
     <div class="hII" id="kpis"></div>
     <div class="heroFoot"><div class="status" id="status"></div></div>
   </section>
@@ -580,58 +725,7 @@
     <aside class="col side">
       <section class="card dock" id="actions"></section>
 
-      <section class="card">
-        <div class="cardHead">
-          <span class="ttl">运行日志</span>
-          <span class="sp"></span>
-          <span class="pill" id="logCount">0</span>
-        </div>
-        <div class="log" id="log" role="log" aria-live="polite" aria-relevant="additions"></div>
-      </section>
 
-      <section class="card collapsed" id="cfgCard">
-        <div class="cardHead cfgHead" id="cfgToggle" role="button" tabindex="0" aria-expanded="false">
-          <span class="ttl">设置</span>
-          <span class="sp"></span>
-          <span class="cfgSum" id="cfgSum">1% · 定时关</span>
-          <span class="chev" aria-hidden="true">⌄</span>
-        </div>
-        <div class="cfgBody" id="cfgBody">
-          <div class="grid">
-            <label>滑点上限（bps）
-              <input type="number" id="cfgSlip" min="0" max="300" step="10" value="100">
-            </label>
-            <label>单次激活上限（空 = 全量）
-              <input type="text" id="cfgMax" placeholder="AiLGNS">
-            </label>
-            <label>激活 deadline（秒）
-              <input type="number" id="cfgDl" min="60" max="1800" step="30" value="300">
-            </label>
-            <label>每日自动领取时间
-              <input type="time" id="cfgAt" value="00:10">
-            </label>
-          </div>
-          <div class="switch">
-            <input type="checkbox" id="cfgAuto">
-            <span>到点自动领取（不会自动激活）</span>
-          </div>
-          <div class="cfgFoot">
-            <button class="link danger" id="btnRevoke" type="button">撤销 DAI 授权</button>
-            <span class="sp"></span>
-            <span class="pill" id="cfgState">已保存</span>
-          </div>
-        </div>
-      </section>
-
-      <section class="card">
-        <div class="cardHead"><span class="ttl">说明</span></div>
-        <ul class="tips">
-          <li>领取不花 DAI，只付 gas。</li>
-          <li>激活按实时价格用 DAI 买入等量 AiLGNS，另付 2.5% 费。</li>
-          <li>激活后锁定 24h，到期在「领取解锁」领回。</li>
-          <li>私钥只在钱包里，本页不接触。</li>
-        </ul>
-      </section>
     </aside>
   </div>
 
@@ -649,9 +743,13 @@
   </div>
 </div>
 
-<div class="toast" id="toast" role="status" aria-live="assertive"></div>
+<div class="res" id="res" data-k="ok" role="status" aria-live="polite">
+  <div class="ric" id="resI">✓</div>
+  <div class="rtx"><b id="resT"></b><span id="resS"></span></div>
+  <button class="rx" id="resX" aria-label="关闭结果提示">×</button>
+</div>
 
 <script src="ethers.umd.min.js"></script>
-<script src="app.js"></script>
+<script src="app.js?v=20261209b"></script>
 </body>
 </html>
