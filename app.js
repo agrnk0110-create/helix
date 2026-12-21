@@ -26,6 +26,8 @@
     VE: '0x52D7f7745D4Ba3dE6C3A0B503815878aeE7eDf14',
     CLOCK: '0x6C5352E15A8327C3F44898FE220100Edc2989C58',
     GAUGE: '0x5DDC8a13eaBda89593BEB885aB8b2afda26a3587',
+    // awakehelix.io/#/swap 用的 HELIX Router（AILGNS→DAI 卖出的同一本合约）
+    ROUTER: '0x0527935979d10685B8571Fa02A8DEDbd6f3024E3',
   };
 
   // Gauge LP 排放的三个池（index.js 里的 AILGNS_*_PAIR）。领取走 GaugeLpManager.claim(pair)，
@@ -81,6 +83,11 @@
       'function balanceOf(address) view returns (uint256)',
       'function allowance(address,address) view returns (uint256)',
       'function approve(address,uint256) returns (bool)',
+    ],
+    router: [
+      'function quoteExactIn(address tokenIn, address tokenOut, uint256 amountIn) view returns (uint256 amountOut)',
+      'function quoteExactOut(address tokenIn, address tokenOut, uint256 amountOut) view returns (uint256 amountIn)',
+      'function swapExactIn(address tokenIn, address tokenOut, uint256 amountIn, uint256 minAmountOut, address to, uint256 deadline) returns (uint256 amountOut)',
     ],
   };
 
@@ -199,6 +206,7 @@
     proofCache: null, inflight: null, fetching: false, lockCheckAt: 0, claimRows: null, _bodyHTML: null,
     gaugeSel: null, gaugeDone: {}, gaugeOpen: false,
   };
+  if (window.__devWalletRead) window.__S = S; // 仅本地桩预览可读
   // 本次会话自管的 nonce 提示：一键领取连发多笔时，防止公共节点 pending 滞后导致 nonce 撞车
   const nonceHint = {};
 
@@ -568,6 +576,7 @@
       daiBal: 0n, allowance: 0n, walletAilgns: 0n,
       quote: { buy: 0n, fee: 0n, total: 0n }, quoteBase: 0n, quoteIsEstimate: false,
       h: 0n, feeBps: 0n, lockSeconds: 0n, unlockIds: [], unlockable: 0n, notes: [],
+      maxDaiIn: 0n, sellAllOut: null,
       locks: [], lockCount: 0, lockedCount: 0, lockedAmount: 0n, nextUnlock: 0,
       power: { total: 0n, active: 0n, pending: 0n, decayed: 0n },
       epoch: 0,
@@ -753,6 +762,18 @@
           out.quoteIsEstimate = true;
         } catch (e) { out.notes.push(`报价失败：${shortErr(e)}`); }
       }
+
+      // 第四轮：只读两个「DAI 不足时卖 AILGNS 补足」要用的数（不触发钱包签名）
+      if (out.h > 0n && out.quote.total > 0n) {
+        const slipNow = Math.min(300, Math.max(0, Number(cfg.slippageBps) || 0));
+        out.maxDaiIn = (out.quote.total * (10000n + BigInt(Math.round(slipNow)))) / 10000n;
+        if (out.daiBal < out.maxDaiIn && out.walletAilgns > 0n) {
+          try {
+            const router = new ethers.Contract(ADDR.ROUTER, ABI.router, prov);
+            out.sellAllOut = BigInt(await router.quoteExactIn(ADDR.AILGNS, ADDR.DAI, out.walletAilgns));
+          } catch (e) { out.notes.push(`AILGNS 卖出报价失败：${shortErr(e)}`); }
+        }
+      }
     }, !!window.__devWalletRead); // 线上恒为 false：读取走公共 RPC，钱包只签名；本地桩预览置 1
 
     out.ms = Date.now() - t0;
@@ -879,6 +900,42 @@
     }
   }
 
+  // 卖出 AILGNS 换 DAI：算「至少要卖多少 AILGNS 才能拿到 targetOut DAI」。
+  // awakehelix 的卖出页只用 quoteExactIn 报价；quoteExactOut 的口径没验证过，
+  // 所以拿它当起点，再用 quoteExactIn 回验并按比例放大（最多 5 轮）。
+  async function neededAilForDai(prov, targetOut, maxIn) {
+    const router = new ethers.Contract(ADDR.ROUTER, ABI.router, prov);
+    const outOf = async (v) => BigInt(await router.quoteExactIn(ADDR.AILGNS, ADDR.DAI, v));
+    const maxOut = await outOf(maxIn);
+    if (maxOut < targetOut) {
+      throw new Error(`AILGNS 不够：卖出全部 ${fmt(maxIn, 4)} 约得 ${fmt(maxOut, 2)} DAI，还差 ${fmt(targetOut, 2)} DAI`);
+    }
+    let need = 0n;
+    try { need = BigInt(await router.quoteExactOut(ADDR.AILGNS, ADDR.DAI, targetOut)); } catch (_) { need = 0n; }
+    if (need > maxIn) need = maxIn;
+    let out = 0n;
+    for (let i = 0; i < 5; i++) {
+      if (need <= 0n) need = 1n;
+      out = await outOf(need);
+      if (out >= targetOut) return { amountIn: need, expectedOut: out };
+      need = (need * targetOut) / out + 1n;
+      need = need + need / 1000n;
+      if (need > maxIn) break;
+    }
+    // 兜底：在 [need, maxIn] 之间二分，保证 quoteExactIn 拿到 targetOut
+    let lo = need > maxIn ? maxIn / 2n : need;
+    let hi = maxIn;
+    if (await outOf(lo) >= targetOut) return { amountIn: lo, expectedOut: await outOf(lo) };
+    for (let i = 0; i < 20 && hi - lo > 1n; i++) {
+      const mid = (lo + hi) / 2n;
+      const o = await outOf(mid);
+      if (o >= targetOut) hi = mid; else lo = mid;
+    }
+    out = await outOf(hi);
+    if (out < targetOut) throw new Error('AILGNS 卖出报价异常，请稍后再试');
+    return { amountIn: hi, expectedOut: out };
+  }
+
   async function prepareActivate(account) {
     await ensureChain();
     // 读操作一律走公共节点：钱包自定义 RPC 的 eth_call 会偶发返回
@@ -907,19 +964,58 @@
     const maxDaiIn = (total * (10000n + slip)) / 10000n;
 
     const dai = new ethers.Contract(ADDR.DAI, ABI.erc20, prov);
-    const [bal, allow] = await Promise.all([
+    const ail = new ethers.Contract(ADDR.AILGNS, ABI.erc20, prov);
+    const [bal, allow, walletAil, ailAllow] = await Promise.all([
       dai.balanceOf(account),
       dai.allowance(account, ADDR.TURBINE),
+      ail.balanceOf(account),
+      ail.allowance(account, ADDR.ROUTER),
     ]);
-    if (bal < maxDaiIn) {
-      throw new Error(`DAI 不足：需要 ${fmt(maxDaiIn, 2)}，余额 ${fmt(bal, 2)}`);
-    }
-    return { h, amount, total, fee, maxDaiIn, needApprove: allow < maxDaiIn, bal };
+    const base = { h, amount, total, fee, maxDaiIn, needApprove: allow < maxDaiIn, bal };
+    if (bal >= maxDaiIn) return base;
+
+    // DAI 不足：按 maxDaiIn 的缺口卖出钱包 AILGNS 补齐，再多卖 10 DAI 作缓冲
+    const short = maxDaiIn - bal;
+    const targetOut = short + ethers.parseUnits('10', 18);
+    if (walletAil === 0n) throw new Error(`DAI 不足：需要 ${fmt(maxDaiIn, 2)}，余额 ${fmt(bal, 2)}，钱包里也没有 AILGNS 可卖`);
+    const need = await neededAilForDai(prov, targetOut, walletAil);
+    return {
+      ...base,
+      needSwap: true, short, targetOut,
+      swapIn: need.amountIn, swapOut: need.expectedOut,
+      walletAil,
+      needAilApprove: ailAllow < need.amountIn,
+    };
   }
 
   async function executeActivate(account, plan) {
     await ensureChain();
     const signer = await getSigner();
+
+    if (plan.needSwap) {
+      const ailW = new ethers.Contract(ADDR.AILGNS, ABI.erc20, signer);
+      const ailR = new ethers.Contract(ADDR.AILGNS, ABI.erc20, getRpcProvider());
+      if (plan.needAilApprove) {
+        log(`授权 AILGNS ${fmt(plan.swapIn, 6)} 给 Router（只够本次卖出）…`);
+        resShow('pending', '正在授权 AILGNS', `卖出 ${fmt(plan.swapIn, 4)} 才够补足 DAI`);
+        const txa = await sendTx(ailW, ailR, 'approve', [ADDR.ROUTER, plan.swapIn], account);
+        await txa.wait();
+        log('AILGNS 授权 ✓', 'ok');
+      }
+      resShow('pending', '正在卖出 AILGNS', `${fmt(plan.swapIn, 4)} AiLGNS → 约 ${fmt(plan.swapOut, 2)} DAI`);
+      const router = new ethers.Contract(ADDR.ROUTER, ABI.router, signer);
+      const routerR = new ethers.Contract(ADDR.ROUTER, ABI.router, getRpcProvider());
+      const swapDeadline = Math.floor(Date.now() / 1000) + Number(cfg.deadlineSec || 300);
+      const stx = await sendTx(router, routerR, 'swapExactIn',
+        [ADDR.AILGNS, ADDR.DAI, plan.swapIn, plan.targetOut, account, swapDeadline], account);
+      await stx.wait();
+      log('卖出 ✓', 'ok');
+      const daiAfter = await new ethers.Contract(ADDR.DAI, ABI.erc20, getRpcProvider()).balanceOf(account);
+      if (daiAfter < plan.maxDaiIn) {
+        throw new Error(`卖出后 DAI 仍不足：${fmt(daiAfter, 2)} < ${fmt(plan.maxDaiIn, 2)}，已停止激活`);
+      }
+      resShow('pending', '正在激活', `${fmt(plan.amount, 6)} AiLGNS · 最多 ${fmt(plan.maxDaiIn, 4)} DAI`);
+    }
 
     if (plan.needApprove) {
       log(`授权 DAI ${fmt(plan.maxDaiIn, 4)} 给 Turbine（含滑点上限）…`);
@@ -986,20 +1082,27 @@
       <div class="row"><span class="k">授权上限</span><span class="v mono">${fmt(plan.maxDaiIn, 4)}</span></div>
       <div class="row"><span class="k">滑点保护</span><span class="v mono">${slipPct.toFixed(2)}%</span></div>
       <div class="row"><span class="k">锁定期</span><span class="v mono">${lockH} 小时</span></div>
+      ${plan.needSwap ? `
+      <div class="row"><span class="k">DAI 余额</span><span class="v mono">${fmt(plan.bal, 2)}（差 ${fmt(plan.short, 2)}）</span></div>
+      <div class="row"><span class="k">将卖出 AILGNS</span><span class="v mono">${fmt(plan.swapIn, 4)}</span></div>
+      <div class="row"><span class="k">预计到账 DAI</span><span class="v mono">${fmt(plan.swapOut, 2)}</span></div>` : ''}
       ${rest > 0n ? `<div class="hint">激活后还剩 ${fmt(rest, 6)} AiLGNS 待激活（受单次上限限制）。</div>` : ''}
-      ${plan.needApprove ? '<div class="hint">需要先做一次 DAI 授权，钱包里会多一次确认。</div>' : '<div class="hint">DAI 授权已有，可直接激活。</div>'}
-      <div class="hint warn">确认后按链上实时价格成交，剩余 DAI 不会退回。</div>`;
+      ${plan.needSwap
+        ? `<div class="hint">缺的 DAI 用钱包 AILGNS 卖出补齐（含 3% 卖出费，再多留 10 DAI）；${plan.needAilApprove ? '首次需 AILGNS 授权，' : ''}${plan.needApprove ? '激活前再授权 DAI。' : 'DAI 授权已有。'}</div>`
+        : (plan.needApprove ? '<div class="hint">需要先做一次 DAI 授权，钱包里会多一次确认。</div>' : '<div class="hint">DAI 授权已有，可直接激活。</div>')}
+      <div class="hint warn">确认后按链上实时价格成交，剩余 DAI 不会退回。${plan.needSwap ? '卖出后 DAI 仍不够会自动停止，不会继续激活。' : ''}</div>`;
 
     const ok = await confirmSheet({
       title: `确认激活 ${fmt(plan.amount, 6)} AiLGNS`,
       body,
-      okText: '去钱包签名',
+      okText: plan.needSwap ? '卖出并激活' : '去钱包签名',
       cancelText: '再想想',
     });
     if (!ok) { log('已取消激活'); return; }
 
     busy(true);
-    resShow('pending', '正在激活', `${fmt(plan.amount, 6)} AiLGNS · 最多 ${fmt(plan.maxDaiIn, 4)} DAI`);
+    resShow('pending', plan.needSwap ? '正在卖出并激活' : '正在激活',
+      plan.needSwap ? `先卖 ${fmt(plan.swapIn, 4)} AiLGNS，再激活 ${fmt(plan.amount, 6)} AiLGNS` : `${fmt(plan.amount, 6)} AiLGNS · 最多 ${fmt(plan.maxDaiIn, 4)} DAI`);
     try {
       await executeActivate(account, plan);
     } catch (e) {
@@ -1807,8 +1910,11 @@
     const b = S.busy;
     const q = p ? p.quote : null;
     const prog = S.progress ? `领取中 ${S.progress.i}/${S.progress.n}` : '';
-    const daiShort = p && p.h > 0n && q.total > 0n && p.daiBal < q.total;
-    const canActivate = !b && p && p.h > 0n && !daiShort;
+    const needDai = p ? (p.maxDaiIn || (q && q.total) || 0n) : 0n;
+    const daiShort = p && p.h > 0n && needDai > 0n && p.daiBal < needDai;
+    const swapOk = !!(p && p.h > 0n && daiShort && p.walletAilgns > 0n
+      && p.sellAllOut != null && p.daiBal + p.sellAllOut >= needDai);
+    const canActivate = !b && p && p.h > 0n && (!daiShort || swapOk);
     const gaugePending = gaugeSelAmount() > 0n;
     const emissionPending = p && (p.total > 0n || gaugePending);
     const unlockPending = p && p.unlockable > 0n;
@@ -1842,7 +1948,12 @@
       else if (unlockPending && vePending) { title = '下一步 · 领取解锁与本金'; sub = `解锁 ${fmt(p.unlockable, 6)} + 本金 ${fmt(p.ve.claimable, 6)} AiLGNS`; }
       else if (unlockPending) { title = '下一步 · 领取解锁'; sub = `可领 ${fmt(p.unlockable, 6)} AiLGNS`; }
       else if (vePending) { title = '下一步 · 领取本金'; sub = `已释放 ${fmt(p.ve.claimable, 6)} AiLGNS 领回钱包`; }
-      else if (p.h > 0n) { title = '下一步 · 涡轮激活'; sub = daiShort ? 'DAI 不足，先补余额或降低上限' : `需付约 ${fmt(q.total, 2)} DAI · 锁 ${Math.round(Number(p.lockSeconds || 86400) / 3600)}h`; }
+      else if (p.h > 0n) {
+        title = '下一步 · 涡轮激活';
+        sub = daiShort
+          ? (swapOk ? `DAI 差 ${fmt(needDai - p.daiBal, 2)} · 卖出 AILGNS 补足后激活` : 'DAI 不足，先补余额或降低上限')
+          : `需付约 ${fmt(q.total, 2)} DAI · 锁 ${Math.round(Number(p.lockSeconds || 86400) / 3600)}h`;
+      }
       else { title = '暂无可领'; sub = `下次结算 ${fmtCountdown(Math.floor(Date.now() / 1000) + nextSettleIn())} 后再来`; }
     }
 
@@ -1852,7 +1963,7 @@
       <div class="dockActs">
         ${!p ? `<button class="cta" data-act="connect" ${S.account ? 'disabled' : ''}>${S.account ? '读取中…' : '连接钱包'}</button>` : `
         <button class="cta${claimPending ? '' : ' tonal'}" data-act="claim" ${b || !claimPending ? 'disabled' : ''}>${cta}</button>
-        <button class="cta ${claimPending ? 'tonal' : 'vio'}" data-act="activate" ${canActivate ? '' : 'disabled'}>${daiShort ? 'DAI 不足' : p.h > 0n ? `确认激活 ${fmt(p.h, 6)}` : '暂无可激活'}</button>`}
+        <button class="cta ${claimPending ? 'tonal' : 'vio'}" data-act="activate" ${canActivate ? '' : 'disabled'}>${daiShort ? (swapOk ? 'AILGNS+DAI激活' : 'DAI 不足') : p.h > 0n ? `确认激活 ${fmt(p.h, 6)}` : '暂无可激活'}</button>`}
       </div>
       <div class="dockLinks">
         <button class="link" data-act="refresh" ${b ? 'disabled' : ''}>刷新</button>
