@@ -691,6 +691,14 @@
   .c2kpi.has .split { color: #3E7C5F; }
   .c2kpi.has .split b { color: #0B6B3A; }
   .c2kpi.has .sk { background: linear-gradient(90deg, #dff3e7 25%, #eefaf3 37%, #dff3e7 63%); background-size: 300% 100%; }
+
+  /* 汇总卡内嵌钱包余额（AiLGNS / DAI） */
+  .wbal { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 9px; margin-top: 10px; padding: 5px 12px;
+    border-radius: 999px; background: rgba(255,255,255,.18); color: rgba(255,255,255,.92); font-size: 11.5px; font-weight: 700; }
+  .c2kpi.has .wbal { background: #fff; color: #0B6B3A; border: 1px solid #BCE8CF; }
+  .wbal .wl { font-weight: 600; opacity: .8; }
+  .wbal .wd { width: 1px; height: 11px; background: currentColor; opacity: .28; }
+  .wbal b { font-weight: 800; font-variant-numeric: tabular-nums; }
 </style>
 <style id="no-dbltap-zoom">html,body{touch-action:manipulation}</style>
 </head>
@@ -751,6 +759,6 @@
 </div>
 
 <script src="ethers.umd.min.js"></script>
-<script src="app.js?v=20261221a"></script>
+<script src="app.js?v=20261222a"></script>
 </body>
 </html>
