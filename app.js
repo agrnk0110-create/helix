@@ -1493,7 +1493,8 @@
       ? '<span class="sk" style="width:70px;display:inline-block"></span>'
       : `<span>奖励 <b>${fmt(total, 6)}</b></span><span>LP 排放 <b>${fmt(gAmt, 6)}</b></span><span>释放 <b>${fmt(release, 6)}</b></span>`;
     const hasClaim = sum > 0n;
-    return `<div class="c2kpi${hasClaim ? ' has' : ''}"><div class="lab">今天可领</div><div class="amt">${big}</div><div class="split">${split}</div></div>`;
+    const wbal = `<span class="wl">钱包</span><span>AiLGNS <b>${loading ? '—' : fmt(p.walletAilgns || 0n, 2)}</b></span><span class="wd"></span><span>DAI <b>${loading ? '—' : fmt(p.daiBal || 0n, 2)}</b></span>`;
+    return `<div class="c2kpi${hasClaim ? ' has' : ''}"><div class="lab">今天可领</div><div class="amt">${big}</div><div class="split">${split}</div><div class="wbal">${wbal}</div></div>`;
   }
 
   function c2Col(tag, total, rows, loading) {
