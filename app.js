@@ -162,7 +162,7 @@
   const cfg = loadCfg();
   function saveCfg() { try { localStorage.setItem(KEY_CFG, JSON.stringify(cfg)); } catch {} }
 
-  const VERSION = '0.9.2';
+  const VERSION = '0.9.3';
 
   // 上次快照：冷启动时先把上一次的数字灰字显示出来，不再白屏等链上
   const SNAP_KEYS = ['staticAmount', 'dynamicAmount', 'dynamicGross', 'lpAmount', 'total', 'grossTotal',
