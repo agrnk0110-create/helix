@@ -555,6 +555,13 @@
   .c2col li:first-child { border-top: 0; padding-top: 2px; }
   .c2col li b { color: var(--txt); font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .c2col li.zero b { color: var(--dim2); }
+  /* ④ 其他奖励（投票者手续费 / 治理激励 / LFEO） */
+  .xcard { margin-top: 12px; padding: 12px 14px; }
+  .xcard .xrow { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 0; border-top: 1px dashed #eef0fa; }
+  .xcard .xrow .xn { font-size: 12px; font-weight: 700; color: var(--txt); }
+  .xcard .xrow .xn small { display: block; margin-top: 2px; font-size: 10px; font-weight: 500; color: var(--dim2); }
+  .xcard .xrow b { font-size: 12px; font-weight: 800; text-align: right; font-variant-numeric: tabular-nums; }
+  .xcard .xsum { margin-top: 6px; padding-top: 8px; border-top: 1px dashed #eef0fa; font-size: 10px; color: var(--dim2); }
   .c2turb { display: block; margin-top: 12px; }
   .c2turb .head { display: flex; align-items: baseline; gap: 8px; }
   .c2turb .head .n { margin-top: 0; }
@@ -759,6 +766,6 @@
 </div>
 
 <script src="ethers.umd.min.js"></script>
-<script src="app.js?v=20261222a"></script>
+<script src="app.js?v=20261224a"></script>
 </body>
 </html>

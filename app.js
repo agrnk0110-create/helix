@@ -28,6 +28,10 @@
     GAUGE: '0x5DDC8a13eaBda89593BEB885aB8b2afda26a3587',
     // awakehelix.io/#/swap 用的 HELIX Router（AILGNS→DAI 卖出的同一本合约）
     ROUTER: '0x0527935979d10685B8571Fa02A8DEDbd6f3024E3',
+    // 官网「全部领取」里另外三类奖励（2026-12-24 补）
+    FEE: '0x7088e192b9b7f41A07bB3f79378e13454D8a80D5',
+    INC: '0x1a5007A65610b1b55c0d78626B0B7FE1c590FEEC',
+    LFEO: '0xA4e362201f74A9ea4f227B941026Ce6C9397C196',
   };
 
   // Gauge LP 排放的三个池（index.js 里的 AILGNS_*_PAIR）。领取走 GaugeLpManager.claim(pair)，
@@ -70,6 +74,26 @@
       'function lpOf(address pair, address user) view returns (uint256)',
       'function totalUserS(address pair) view returns (uint256)',
       'function claim(address pair)',
+    ],
+    fee: [
+      'function assetCount() view returns (uint256)',
+      'function assetAt(uint256) view returns (address)',
+      'function claimableOf(address user, uint256 epoch, address asset) view returns (uint256)',
+      'function claimableFor(address user, uint256 epoch, address pair, address asset) view returns (uint256)',
+      'function claim(uint256[] epochs)',
+      'function claimFor(uint256[] epochs, address[] pairs)',
+    ],
+    inc: [
+      'function assetCount() view returns (uint256)',
+      'function assetAt(uint256) view returns (address)',
+      'function claimableOf(address user, uint256 epoch, address pair, address asset) view returns (uint256)',
+      'function claim(uint256[] epochs, address[] pairs)',
+    ],
+    lfeo: [
+      'function lfeosOf(address) view returns (uint256[])',
+      'function lfeoOf(uint256 id) view returns (address owner, address pair, uint256 sAmount, uint256 capUsd, uint256 realizedUsd, uint256 claimed, uint8 status, uint256 openedDay)',
+      'function claimableOf(uint256 id) view returns (uint256)',
+      'function claim(uint256 id)',
     ],
     clock: ['function currentEpoch() view returns (uint256)', 'function minLockEpochs() view returns (uint256)', 'function maxLockEpochs() view returns (uint256)'],
     ve: [
@@ -339,6 +363,9 @@
       clock: new ethers.Contract(ADDR.CLOCK, ABI.clock, prov),
       ve: new ethers.Contract(ADDR.VE, ABI.ve, prov),
       gauge: new ethers.Contract(ADDR.GAUGE, ABI.gauge, prov),
+      fee: new ethers.Contract(ADDR.FEE, ABI.fee, prov),
+      inc: new ethers.Contract(ADDR.INC, ABI.inc, prov),
+      lfeo: new ethers.Contract(ADDR.LFEO, ABI.lfeo, prov),
     };
   }
   async function getSigner() {
@@ -567,6 +594,80 @@
     }).catch(() => {});
   }
 
+
+  // 其他奖励（2026-12-24）：投票者手续费 FeeCollector + 治理激励 GovernanceIncentiveVault + LFEO。
+  // 候选 epoch / pair 来自官网 rewards 接口（与官方页面同源）；可领金额全部以链上 claimableOf 为准。
+  function bonusSym(a) {
+    const x = String(a).toLowerCase();
+    if (x === ADDR.DAI.toLowerCase()) return 'DAI';
+    if (x === ADDR.AILGNS.toLowerCase()) return 'AiLGNS';
+    return short(a);
+  }
+  async function readExtras(prov, account, out) {
+    const e = out.extra;
+    try {
+      const fee = new ethers.Contract(ADDR.FEE, ABI.fee, prov);
+      const inc = new ethers.Contract(ADDR.INC, ABI.inc, prov);
+      const lf = new ethers.Contract(ADDR.LFEO, ABI.lfeo, prov);
+      const [fN, iN, idsRaw, api] = await Promise.all([
+        fee.assetCount().catch(() => 0n),
+        inc.assetCount().catch(() => 0n),
+        lf.lfeosOf(account).catch(() => []),
+        fetchJson(`${API}/rewards/${account}`, 4000).catch(() => null),
+      ]);
+      const fAddrs = await Promise.all(Array.from({ length: Number(fN) || 0 }, (_, i) => fee.assetAt(i).catch(() => null)));
+      const iAddrs = await Promise.all(Array.from({ length: Number(iN) || 0 }, (_, i) => inc.assetAt(i).catch(() => null)));
+      const fSyms = fAddrs.map(bonusSym);
+      const iSyms = iAddrs.map(bonusSym);
+      const ids = Array.from(idsRaw || []).map((x) => BigInt(x));
+      const candsFee = [];
+      const candsInc = [];
+      if (api) {
+        const seen = new Set();
+        (api.epochsVoted || []).forEach((x) => {
+          const k = `${Number(x)}|`;
+          if (!seen.has(k)) { seen.add(k); candsFee.push({ epoch: Number(x), pair: null }); }
+        });
+        (api.feeCandidates || []).forEach((x) => {
+          const k = `${Number(x.epoch)}|${String(x.pair).toLowerCase()}`;
+          if (!seen.has(k)) { seen.add(k); candsFee.push({ epoch: Number(x.epoch), pair: x.pair }); }
+        });
+        (api.incentiveCandidates || []).forEach((x) => candsInc.push({ epoch: Number(x.epoch), pair: x.pair }));
+      } else if (fSyms.length || iSyms.length) {
+        out.notes.push('奖励候选接口没返回：投票者手续费 / 治理激励 本次可能显示为 0（可点刷新重试）');
+      }
+      const readFee = candsFee.map(async (c) => {
+        const amts = await Promise.all(fAddrs.map((a) => (c.pair
+          ? fee.claimableFor(account, c.epoch, c.pair, a)
+          : fee.claimableOf(account, c.epoch, a)).catch(() => 0n)));
+        return { epoch: c.epoch, pair: c.pair, amounts: amts.map((v) => BigInt(v)) };
+      });
+      const readInc = candsInc.map(async (c) => {
+        const amts = await Promise.all(iAddrs.map((a) => inc.claimableOf(account, c.epoch, c.pair, a).catch(() => 0n)));
+        return { epoch: c.epoch, pair: c.pair, amounts: amts.map((v) => BigInt(v)) };
+      });
+      const [feeAll, incAll, lfAmts] = await Promise.all([
+        Promise.all(readFee),
+        Promise.all(readInc),
+        Promise.all(ids.map((id) => lf.claimableOf(id).catch(() => 0n))),
+      ]);
+      e.feeRows = feeAll.filter((r) => r.amounts.some((v) => v > 0n)).sort((a, b) => a.epoch - b.epoch);
+      e.incRows = incAll.filter((r) => r.amounts.some((v) => v > 0n))
+        .sort((a, b) => a.epoch - b.epoch || String(a.pair).localeCompare(String(b.pair)));
+      e.lfeoIds = ids.map((id, i) => ({ id: String(id), amount: BigInt(lfAmts[i] || 0n) })).filter((x) => x.amount > 0n);
+      const part = (rows, syms, i) => ({ symbol: syms[i], amount: rows.reduce((a, r) => a + (r.amounts[i] || 0n), 0n) });
+      e.feeSyms = fSyms;
+      e.incSyms = iSyms;
+      e.feeParts = fSyms.map((_, i) => part(e.feeRows, fSyms, i)).filter((x) => x.amount > 0n);
+      e.incParts = iSyms.map((_, i) => part(e.incRows, iSyms, i)).filter((x) => x.amount > 0n);
+      e.lfeoTotal = e.lfeoIds.reduce((a, x) => a + x.amount, 0n);
+      e.count = e.feeRows.length + e.incRows.length + e.lfeoIds.length;
+      e.ready = true;
+    } catch (err) {
+      out.notes.push(`其他奖励读取失败：${shortErr(err)}`);
+    }
+  }
+
   async function preflight(account, onStage) {
     const t0 = Date.now();
     const out = {
@@ -582,6 +683,7 @@
       epoch: 0,
       ve: { count: 0, permanent: 0, principal: 0n, remaining: 0n, released: 0n, claimable: 0n, perEpoch: 0n, lastEpochEnd: 0, ids: [], closed: 0 },
       gauge: { pools: [], total: 0n },
+      extra: { ready: false, feeRows: [], feeParts: [], incRows: [], incParts: [], lfeoIds: [], lfeoTotal: 0n, count: 0 },
     };
 
     // 钱包是否在正确链上（本地调用，几十毫秒），决定优先走钱包还是公共 RPC
@@ -635,6 +737,7 @@
         out.gauge.pools[i] = { pair: g.pair, name: g.name, lp: gLp, totalS: gTot, pending: gPend };
       }));
       out.gauge.total = out.gauge.pools.reduce((a, b) => a + (b ? b.pending : 0n), 0n);
+      const extraJob = readExtras(prov, account, out);
       out.coreMs = Date.now() - t0;
       if (onStage) onStage(out, 'core');
 
@@ -747,6 +850,7 @@
         })());
       }
       await Promise.all(jobs);
+      await extraJob;
 
       out.total = out.staticAmount + out.dynamicAmount + out.lpAmount;
       out.grossTotal = out.staticAmount + out.dynamicGross + out.lpAmount;
@@ -827,11 +931,12 @@
           after: () => { S.gaugeDone[x.pair] = true; },
         });
       });
+      bonusSteps(pre).forEach((s) => steps.push(s));
       if (pre.unlockable > 0n) steps.push({ name: '解锁锁仓', amount: pre.unlockable, kind: 'unlock' });
       if (pre.ve && pre.ve.claimable > 0n) steps.push({ name: 'veAiLGNS 本金', amount: pre.ve.claimable, kind: 've' });
 
       if (!steps.length) {
-        log('今日三笔均为 0，也没有到期的锁仓或本金', 'warn');
+        log('今日没有可领取的奖励（排放 / 其他奖励 / 到期锁仓都已领或为 0）', 'warn');
         toast('info', '今日无可领取', '明天结算后再来');
         return;
       }
@@ -844,13 +949,13 @@
       const RC = contracts(getRpcProvider());
       let failed = null;
       let fails = 0;
-      const rows = steps.map((s) => ({ name: s.name, amount: s.amount, status: 'wait' }));
+      const rows = steps.map((s) => ({ name: s.name, amount: s.amount, text: s.amountText || '', status: 'wait' }));
       S.claimRows = rows;
 
       for (let i = 0; i < steps.length; i++) {
         const s = steps[i];
         busy(true, { i: i + 1, n: steps.length });
-        log(`${i + 1}/${steps.length} 领取 ${s.name} ${fmt(s.amount, 6)} …`);
+        log(`${i + 1}/${steps.length} 领取 ${s.name} ${s.amountText || fmt(s.amount, 6)} …`);
         try {
           if (s.kind === 'unlock') {
             const r = await claimUnlockedAll(C, account);
@@ -1404,7 +1509,7 @@
           <b>${items.length} 项待领取，共 ${fmt(sum, 6)} AiLGNS ${stale}</b>
           <span>${items.map(([n, v]) => `${n} ${fmt(v, 6)}`).join(' · ')}</span>
         </div>
-        <button class="nbtn" data-nact="claim" ${S.busy ? 'disabled' : ''}>一键领取</button>`;
+        <button class="nbtn" data-nact="claim" ${S.busy ? 'disabled' : ''}>奖励全部领取</button>`;
     } else {
       bar.className = 'nbar zero';
       const left = nextSettleIn();
@@ -1697,7 +1802,7 @@
         </div>
         <div class="gbar">
           <div class="sum">已选 <b>${cnt} 个池 · 需签 ${cnt} 笔</b></div>
-          <span class="gtip">随下方「一键领取」一起领</span>
+          <span class="gtip">随下方「奖励全部领取」一起领</span>
         </div>
       </div>
     </section>`;
@@ -1812,6 +1917,62 @@
     }
   }
 
+
+  function extraText(parts) {
+    return (parts || []).filter((x) => x.amount > 0n).map((x) => `${fmt(x.amount, 6)} ${x.symbol}`).join(' + ');
+  }
+  // 「④ 其他奖励」卡：投票者手续费 / 治理激励 / LFEO，随「奖励全部领取」一起领
+  function extraCard(p) {
+    const e = p && p.extra;
+    if (!e || !e.count) return '';
+    const rows = [];
+    if (e.feeRows.length) rows.push(`<div class="xrow"><span class="xn">投票者手续费<small>${e.feeRows.length} 条可领</small></span><b>${extraText(e.feeParts)}</b></div>`);
+    if (e.incRows.length) rows.push(`<div class="xrow"><span class="xn">治理激励<small>${e.incRows.length} 条可领</small></span><b>${extraText(e.incParts)}</b></div>`);
+    if (e.lfeoIds.length) rows.push(`<div class="xrow"><span class="xn">LFEO 奖励<small>${e.lfeoIds.length} 笔可领</small></span><b>${fmt(e.lfeoTotal, 6)} AiLGNS</b></div>`);
+    return `<section class="c2col xcard"><div class="tag">④ 其他奖励</div>${rows.join('')}<div class="xsum">已并入「奖励全部领取」</div></section>`;
+  }
+  function bonusRowsText(rows, syms) {
+    return (syms || []).map((sym, i) => {
+      const v = rows.reduce((a, r) => a + (r.amounts[i] || 0n), 0n);
+      return v > 0n ? `${fmt(v, 6)} ${sym}` : '';
+    }).filter(Boolean).join(' + ');
+  }
+  // 其他奖励的领取步骤：与官网一致，fee 全局 claim(epochs)、fee 分池 claimFor(epochs,pairs)、
+  // 激励 claim(epochs,pairs)，都按 20 条一片；LFEO 逐 id claim(id)。
+  function bonusSteps(pre) {
+    const e = pre && pre.extra;
+    const out = [];
+    if (!e) return out;
+    const feePlain = e.feeRows.filter((r) => !r.pair);
+    for (let i = 0; i < feePlain.length; i += 20) {
+      const chunk = feePlain.slice(i, i + 20);
+      out.push({
+        name: `投票者手续费 ×${chunk.length}`, amount: 0n, amountText: bonusRowsText(chunk, e.feeSyms),
+        call: (c, rc, a) => sendTx(c.fee, rc.fee, 'claim', [chunk.map((r) => r.epoch)], a),
+      });
+    }
+    const feePair = e.feeRows.filter((r) => !!r.pair);
+    for (let i = 0; i < feePair.length; i += 20) {
+      const chunk = feePair.slice(i, i + 20);
+      out.push({
+        name: `投票者手续费（分池）×${chunk.length}`, amount: 0n, amountText: bonusRowsText(chunk, e.feeSyms),
+        call: (c, rc, a) => sendTx(c.fee, rc.fee, 'claimFor', [chunk.map((r) => r.epoch), chunk.map((r) => r.pair)], a),
+      });
+    }
+    for (let i = 0; i < e.incRows.length; i += 20) {
+      const chunk = e.incRows.slice(i, i + 20);
+      out.push({
+        name: `治理激励 ×${chunk.length}`, amount: 0n, amountText: bonusRowsText(chunk, e.incSyms),
+        call: (c, rc, a) => sendTx(c.inc, rc.inc, 'claim', [chunk.map((r) => r.epoch), chunk.map((r) => r.pair)], a),
+      });
+    }
+    (e.lfeoIds || []).forEach((x) => out.push({
+      name: `LFEO 奖励 #${x.id}`, amount: x.amount, amountText: `${fmt(x.amount, 6)} AiLGNS`,
+      call: (c, rc, a) => sendTx(c.lfeo, rc.lfeo, 'claim', [x.id], a),
+    }));
+    return out;
+  }
+
   function renderBody() {
     const p = S.pre;
     if (!p) {
@@ -1884,7 +2045,7 @@
     const resultCard = (S.claimRows && S.claimRows.length) ? `<section class="card step">
       <div class="sh"><span class="no">✓</span><div><h3>本次领取结果</h3><p>${S.claimRows.filter((r) => r.status === 'ok').length}/${S.claimRows.length} 笔成功</p></div></div>
       <div class="rows">
-        ${S.claimRows.map((r) => `<div class="row"><span class="k">${esc(r.name)}</span><span class="v mono">${fmt(r.amount, 6)} <span class="chip ${r.status === 'ok' ? 'ok' : r.status === 'err' ? 'err' : 'warn'}">${r.status === 'ok' ? '已领' : r.status === 'err' ? '失败' : '跳过'}</span></span></div>`).join('')}
+        ${S.claimRows.map((r) => `<div class="row"><span class="k">${esc(r.name)}</span><span class="v mono">${r.text || fmt(r.amount, 6)} <span class="chip ${r.status === 'ok' ? 'ok' : r.status === 'err' ? 'err' : 'warn'}">${r.status === 'ok' ? '已领' : r.status === 'err' ? '失败' : '跳过'}</span></span></div>`).join('')}
       </div>
     </section>` : '';
 
@@ -1902,7 +2063,7 @@
     setHtml('flow', '');
     setHtml('assetbar', '');
     setHtml('kpis', c2Kpi(p));
-    setHtml('body', c2Grid(p) + gaugeCard(p) + c2Turb(p) + resultCard);
+    setHtml('body', c2Grid(p) + gaugeCard(p) + extraCard(p) + c2Turb(p) + resultCard);
     bindGauge();
   }
 
@@ -1920,7 +2081,8 @@
     const emissionPending = p && (p.total > 0n || gaugePending);
     const unlockPending = p && p.unlockable > 0n;
     const vePending = p && p.ve && p.ve.claimable > 0n;
-    const claimPending = emissionPending || unlockPending || vePending;
+    const extraPending = !!(p && p.extra && p.extra.count > 0);
+    const claimPending = emissionPending || unlockPending || vePending || extraPending;
     const locked = p && p.lockedCount > 0 && !unlockPending;
 
     // 主按钮文案按「实际要做什么」组合，避免出现三个按钮
@@ -1929,12 +2091,13 @@
     if (emissionPending) parts.push('排放');
     if (unlockPending) parts.push('解锁');
     if (vePending) parts.push('本金');
-    let cta = '一键领取';
+    if (extraPending) parts.push('奖励');
+    let cta = '奖励全部领取';
     if (parts.length === 1 && !emissionPending) {
       if (unlockPending) cta = `领取解锁 ${fmt(p.unlockable, 6)}`;
       else if (vePending) cta = `领取本金 ${fmt(p.ve.claimable, 6)}`;
     } else if (parts.length) {
-      cta = `一键领取 ${fmt(claimTotal, 4)}`;
+      cta = `奖励全部领取 ${fmt(claimTotal, 4)}`;
     }
     if (b && S.progress) cta = prog;
 
@@ -1949,6 +2112,7 @@
       else if (unlockPending && vePending) { title = '下一步 · 领取解锁与本金'; sub = `解锁 ${fmt(p.unlockable, 6)} + 本金 ${fmt(p.ve.claimable, 6)} AiLGNS`; }
       else if (unlockPending) { title = '下一步 · 领取解锁'; sub = `可领 ${fmt(p.unlockable, 6)} AiLGNS`; }
       else if (vePending) { title = '下一步 · 领取本金'; sub = `已释放 ${fmt(p.ve.claimable, 6)} AiLGNS 领回钱包`; }
+      else if (extraPending) { title = '下一步 · 领取其他奖励'; sub = `投票手续费 + 治理激励 + LFEO 奖励，共 ${p.extra.count} 项`; }
       else if (p.h > 0n) {
         title = '下一步 · 涡轮激活';
         sub = daiShort
