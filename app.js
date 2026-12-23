@@ -163,6 +163,7 @@
   function saveCfg() { try { localStorage.setItem(KEY_CFG, JSON.stringify(cfg)); } catch {} }
 
   const VERSION = '0.9.3';
+  const BUILD = '2026-12-24';
 
   // 上次快照：冷启动时先把上一次的数字灰字显示出来，不再白屏等链上
   const SNAP_KEYS = ['staticAmount', 'dynamicAmount', 'dynamicGross', 'lpAmount', 'total', 'grossTotal',
@@ -1922,14 +1923,23 @@
     return (parts || []).filter((x) => x.amount > 0n).map((x) => `${fmt(x.amount, 6)} ${x.symbol}`).join(' + ');
   }
   // 「④ 其他奖励」卡：投票者手续费 / 治理激励 / LFEO，随「奖励全部领取」一起领
+  // 连上钱包就显示（没有可领时为 —），方便一眼确认这一块已生效
   function extraCard(p) {
     const e = p && p.extra;
-    if (!e || !e.count) return '';
-    const rows = [];
-    if (e.feeRows.length) rows.push(`<div class="xrow"><span class="xn">投票者手续费<small>${e.feeRows.length} 条可领</small></span><b>${extraText(e.feeParts)}</b></div>`);
-    if (e.incRows.length) rows.push(`<div class="xrow"><span class="xn">治理激励<small>${e.incRows.length} 条可领</small></span><b>${extraText(e.incParts)}</b></div>`);
-    if (e.lfeoIds.length) rows.push(`<div class="xrow"><span class="xn">LFEO 奖励<small>${e.lfeoIds.length} 笔可领</small></span><b>${fmt(e.lfeoTotal, 6)} AiLGNS</b></div>`);
-    return `<section class="c2col xcard"><div class="tag">④ 其他奖励</div>${rows.join('')}<div class="xsum">已并入「奖励全部领取」</div></section>`;
+    if (!e) return '';
+    const has = (a) => a && a.length;
+    const feeTxt = has(e.feeParts) ? extraText(e.feeParts) : '—';
+    const incTxt = has(e.incParts) ? extraText(e.incParts) : '—';
+    const lfTxt = e.lfeoTotal > 0n ? `${fmt(e.lfeoTotal, 6)} AiLGNS` : '—';
+    const feeSub = has(e.feeRows) ? `${e.feeRows.length} 条可领` : '暂无可领';
+    const incSub = has(e.incRows) ? `${e.incRows.length} 条可领` : '暂无可领';
+    const lfSub = has(e.lfeoIds) ? `${e.lfeoIds.length} 笔可领` : '暂无可领';
+    const xsum = e.count ? '已并入「奖励全部领取」' : (e.ready ? '暂无可领取的其他奖励' : '读取失败，点刷新重试');
+    return `<section class="c2col xcard"><div class="tag">④ 其他奖励</div>
+      <div class="xrow"><span class="xn">投票者手续费<small>${feeSub}</small></span><b>${feeTxt}</b></div>
+      <div class="xrow"><span class="xn">治理激励<small>${incSub}</small></span><b>${incTxt}</b></div>
+      <div class="xrow"><span class="xn">LFEO 奖励<small>${lfSub}</small></span><b>${lfTxt}</b></div>
+      <div class="xsum">${xsum}</div></section>`;
   }
   function bonusRowsText(rows, syms) {
     return (syms || []).map((sym, i) => {
@@ -2384,7 +2394,7 @@
     render();
     renderLog();
     // 版本号实时显示：改代码时忘了同步 index.html 的硬编码版本，用户无法判断加载的是哪一版
-    try { const vt = el('verTag'); if (vt) vt.textContent = 'v' + VERSION; } catch (_) {}
+    try { const vt = el('verTag'); if (vt) vt.textContent = 'v' + VERSION + ' · ' + BUILD; } catch (_) {}
 
     // 页面一打开就并行预热：当天 day + 公共 RPC 连接，和钱包授权同时进行
     prefetchDay();
